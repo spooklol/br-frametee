@@ -2084,16 +2084,22 @@ out:
  * import: running the game's world loader
  * ============================================================================================ */
 
-/* The game's entry points (Bike Race 8.x): the world list and loader, the per-world level getter,
- * and the level object's layout (segments, medal values, start, finish). Obfuscated names, so a
- * game update that renames them needs a row added here. */
+/* The level code is found by shape rather than by its obfuscated names, which change with every
+ * version of the game, so newer versions work without a change here:
+ *   - the world loader is the static (int) -> world method whose world has an (int) -> level method,
+ *     a level being the class with a float array (medal values) and two positions (start, finish);
+ *   - the loader's class keeps the world numbers in its static int arrays;
+ *   - a world keeps its levels in a list, and a level keeps its segments in a list one object down.
+ * The shape is the same in every version seen from 8.30.1 to 8.33.0 (older ones build levels differently). */
 typedef struct {
-  const char *version, *worlds_class, *world_ids_field, *load_world, *level_count, *get_level;
-} br_entry;
-static const br_entry kEntries[] = {
-    {"8.33.0", "Lkb/h;", "h", "c", "d", "a"},
-    {"8.32.0", "Ljb/g;", "h", "c", "d", "a"},
-};
+  cls *worlds;
+  method *load, *get;
+  const char *vec; /* the position class */
+} level_code;
+
+#define BR_LEVEL_CODE_ERROR                                                                                    \
+  "This APK's levels could not be read: its level code was not found. The track import needs Bike Race 8.32.0 " \
+  "or newer. To use bikes from an older version or a mod, import one of those first, then use Add bikes from APK."
 
 static method *method_by_name(cls *c, const char *name, const char *params) {
   for (cls *k = c; k; k = k->super)
@@ -2110,9 +2116,12 @@ static slot *obj_field(obj *o, const char *name) {
   return NULL;
 }
 
-static field *static_field(cls *c, const char *name) {
-  for (int i = 0; i < c->sf_n; ++i)
-    if (strcmp(c->sf[i].name, name) == 0) return &c->sf[i];
+/* An object's n-th field of a type, in declaration order. */
+static slot *obj_nth(obj *o, const char *type, int n) {
+  if (!o || !o->f) return NULL;
+  for (cls *c = o->c; c; c = c->super)
+    for (int i = 0; i < c->inf_n; ++i)
+      if (strcmp(c->inf[i].type, type) == 0 && n-- == 0) return &o->f[c->inf[i].index];
   return NULL;
 }
 
@@ -2128,36 +2137,135 @@ static void put_bef(uint8_t *p, float f) {
   put_be32(p, v);
 }
 
-static float vec_x(obj *v) { slot *s = obj_field(v, "a"); return s ? s->f : 0.f; }
-static float vec_y(obj *v) { slot *s = obj_field(v, "b"); return s ? s->f : 0.f; }
+static float vec_x(obj *v) { slot *s = obj_nth(v, "F", 0); return s ? s->f : 0.f; }
+static float vec_y(obj *v) { slot *s = obj_nth(v, "F", 1); return s ? s->f : 0.f; }
+static void put_vec(uint8_t *p, obj *o, const char *vec, int n) {
+  slot *v = obj_nth(o, vec, n);
+  put_bef(p, v && v->l ? vec_x(v->l) : 0.f);
+  put_bef(p + 4, v && v->l ? vec_y(v->l) : 0.f);
+}
+
+/* A position: two floats and nothing else. */
+static bool is_vec_class(cls *c) {
+  if (c->native || c->inf_n != 2) return false;
+  return strcmp(c->inf[0].type, "F") == 0 && strcmp(c->inf[1].type, "F") == 0;
+}
+
+/* The position class of a level (a float array and two positions), or NULL if `c` is not one. */
+static const char *level_vec(cls *c) {
+  if (c->native) return NULL;
+  bool values = false;
+  for (int i = 0; i < c->inf_n; ++i) values = values || strcmp(c->inf[i].type, "[F") == 0;
+  if (!values) return NULL;
+  for (int i = 0; i < c->inf_n; ++i) {
+    if (c->inf[i].type[0] != 'L' || !is_vec_class(find_class(c->inf[i].type))) continue;
+    for (int k = i + 1; k < c->inf_n; ++k)
+      if (strcmp(c->inf[k].type, c->inf[i].type) == 0) return c->inf[i].type;
+  }
+  return NULL;
+}
+
+static int32_t list_len(const obj *o) { return o && o->kind == K_LIST ? o->p.list.n : -1; }
+
+static bool find_level_code(level_code *lc) {
+  memset(lc, 0, sizeof *lc);
+  int best = -1;
+  for (int d = 0; d < V->dex_n; ++d) {
+    const dex *x = &V->dexes[d];
+    for (uint32_t i = 0; i < x->meth_n; ++i) {
+      const uint8_t *mi = x->d + x->meth_off + i * 8;
+      const uint32_t proto = rd16(mi + 2);
+      if (strcmp(proto_shorty(x, proto), "LI") != 0) continue;
+      cls *world = find_class(dex_type(x, rd32(x->d + x->proto_off + proto * 12 + 4)));
+      if (world->native) continue;
+      method *get = NULL;
+      const char *vec = NULL;
+      for (int k = 0; k < world->m_n && !vec; ++k) {
+        method *m = &world->m[k];
+        if ((m->access & 0x8) || !m->code || strcmp(m->shorty, "LI") != 0) continue;
+        vec = level_vec(find_class(strchr(m->sig, ')') + 1));
+        get = m;
+      }
+      if (!vec) continue;
+      cls *worlds = find_class(dex_type(x, rd16(mi)));
+      const char *name = dex_str(x, rd32(mi + 4));
+      char *sig = proto_sig(x, proto);
+      method *load = worlds->native ? NULL : class_method(worlds, name, sig);
+      if (!load || !(load->access & 0x8) || !load->code) continue;
+      int lists = 0;
+      for (int k = 0; k < worlds->sf_n; ++k) lists += strcmp(worlds->sf[k].type, "[I") == 0;
+      if (lists <= best) continue;
+      best = lists;
+      lc->worlds = worlds;
+      lc->load = load;
+      lc->get = get;
+      lc->vec = vec;
+    }
+  }
+  return best > 0;
+}
+
+/* The world numbers: the longest of the class's lists (all worlds, in order), then any only another has.
+ * 999 and up are the player's own levels and live events, which have no tracks in the APK. */
+static int world_ids(const level_code *lc, int32_t *out, int max) {
+  const obj *longest = NULL;
+  for (int i = 0; i < lc->worlds->sf_n; ++i) {
+    const obj *o = strcmp(lc->worlds->sf[i].type, "[I") == 0 ? lc->worlds->sf[i].value.l : NULL;
+    if (o && (!longest || o->len > longest->len)) longest = o;
+  }
+  int n = 0;
+  for (int i = -1; longest && i < lc->worlds->sf_n; ++i) {
+    const obj *o = i < 0 ? longest : strcmp(lc->worlds->sf[i].type, "[I") == 0 ? lc->worlds->sf[i].value.l : NULL;
+    for (int32_t k = 0; o && k < o->len && n < max; ++k) {
+      const int32_t w = ((const int32_t *)o->data)[k];
+      bool have = w < 1 || w >= 999;
+      for (int j = 0; j < n && !have; ++j) have = out[j] == w;
+      if (!have) out[n++] = w;
+    }
+  }
+  return n;
+}
+
+/* The n-th object field an object has, its class's own first and then the inherited ones; `*o` is its
+ * value. False past the last. */
+static bool ref_field(const obj *of, int n, obj **o) {
+  for (cls *c = of && of->f ? of->c : NULL; c; c = c->super)
+    for (int i = 0; i < c->inf_n; ++i)
+      if (c->inf[i].type[0] == 'L' && n-- == 0) {
+        *o = of->f[c->inf[i].index].l;
+        return true;
+      }
+  return false;
+}
+
+/* A level's segment list: the list, in one of the objects the level holds, of objects with at least
+ * four positions (the line's ends and its dirt-side corners). */
+static obj *level_segments(obj *level, const char *vec) {
+  obj *h, *o;
+  for (int i = 0; ref_field(level, i, &h); ++i) {
+    if (!h || h->c->native) continue;
+    for (int k = 0; ref_field(h, k, &o); ++k)
+      if (list_len(o) > 0 && obj_nth(o->p.list.v[0], vec, 3)) return o;
+  }
+  return NULL;
+}
 
 /* Keep the geometry that the game's track renderer prepares on each source
  * segment. c/d are its exact dirt-side corners; g controls which segment
  * classes receive a dirt wall or yellow end cap. */
-static bool write_level_visual(obj *seg_holder, const char *track_path, int32_t expected_count) {
-  slot *list_slot = seg_holder ? obj_field(seg_holder, "b") : NULL;
-  obj *segs = list_slot ? list_slot->l : NULL;
-  if (!segs || segs->kind != K_LIST || segs->p.list.n != expected_count) return false;
-
+static bool write_level_visual(obj *segs, const char *vec, const char *track_path) {
+  const int32_t count = segs->p.list.n;
   const size_t record_size = 36;
-  const size_t size = 8 + record_size * (size_t)expected_count;
+  const size_t size = 8 + record_size * (size_t)count;
   uint8_t *buf = (uint8_t *)zalloc(size);
   if (!buf) return false;
   memcpy(buf, "BRVS", 4);
-  put_be32(buf + 4, (uint32_t)expected_count);
-  for (int32_t i = 0; i < expected_count; ++i) {
+  put_be32(buf + 4, (uint32_t)count);
+  for (int32_t i = 0; i < count; ++i) {
     obj *s = segs->p.list.v[i];
-    slot *a = obj_field(s, "a"), *b = obj_field(s, "b");
-    slot *c = obj_field(s, "c"), *d = obj_field(s, "d"), *type = obj_field(s, "g");
+    slot *type = obj_nth(s, "I", 1);
     uint8_t *o = buf + 8 + record_size * (size_t)i;
-    put_bef(o, a && a->l ? vec_x(a->l) : 0.f);
-    put_bef(o + 4, a && a->l ? vec_y(a->l) : 0.f);
-    put_bef(o + 8, b && b->l ? vec_x(b->l) : 0.f);
-    put_bef(o + 12, b && b->l ? vec_y(b->l) : 0.f);
-    put_bef(o + 16, c && c->l ? vec_x(c->l) : 0.f);
-    put_bef(o + 20, c && c->l ? vec_y(c->l) : 0.f);
-    put_bef(o + 24, d && d->l ? vec_x(d->l) : 0.f);
-    put_bef(o + 28, d && d->l ? vec_y(d->l) : 0.f);
+    for (int k = 0; k < 4; ++k) put_vec(o + 8 * k, s, vec, k);
     put_be32(o + 32, type ? (uint32_t)type->i : 0u);
   }
 
@@ -2171,37 +2279,29 @@ static bool write_level_visual(obj *seg_holder, const char *track_path, int32_t 
 }
 
 /* Writes one level in the dumper's layout; returns its segment count or -1. */
-static int write_level(obj *level, const char *path) {
-  slot *seg_holder = obj_field(level, "a"), *values = obj_field(level, "b"), *start = obj_field(level, "c"), *finish = obj_field(level, "d");
-  if (!seg_holder || !seg_holder->l) return -1;
-  slot *list = obj_field(seg_holder->l, "b");
-  if (!list || !list->l || list->l->kind != K_LIST) return -1;
-  obj *segs = list->l;
+static int write_level(obj *level, const char *vec, const char *path) {
+  obj *segs = level_segments(level, vec);
+  if (!segs) return -1;
   const size_t size = 40 + 16 * (size_t)segs->p.list.n;
   uint8_t *buf = (uint8_t *)zalloc(size);
   put_bef(buf, 36.f);
   put_be32(buf + 4, 0);
   put_bef(buf + 8, 0.f);
+  slot *values = obj_nth(level, "[F", 0);
   obj *vals = values ? values->l : NULL;
   for (int i = 0; i < 3; ++i) put_bef(buf + 12 + i * 4, vals && i < vals->len ? ((float *)vals->data)[i] : 0.f);
-  put_bef(buf + 24, start && start->l ? vec_x(start->l) : 0.f);
-  put_bef(buf + 28, start && start->l ? vec_y(start->l) : 0.f);
-  put_bef(buf + 32, finish && finish->l ? vec_x(finish->l) : 0.f);
-  put_bef(buf + 36, finish && finish->l ? vec_y(finish->l) : 0.f);
+  put_vec(buf + 24, level, vec, 0); /* start */
+  put_vec(buf + 32, level, vec, 1); /* finish */
   for (int32_t i = 0; i < segs->p.list.n; ++i) {
-    obj *s = segs->p.list.v[i];
-    slot *a = obj_field(s, "a"), *b = obj_field(s, "b");
     uint8_t *o = buf + 40 + 16 * (size_t)i;
-    put_bef(o, a && a->l ? vec_x(a->l) : 0.f);
-    put_bef(o + 4, a && a->l ? vec_y(a->l) : 0.f);
-    put_bef(o + 8, b && b->l ? vec_x(b->l) : 0.f);
-    put_bef(o + 12, b && b->l ? vec_y(b->l) : 0.f);
+    put_vec(o, segs->p.list.v[i], vec, 0);
+    put_vec(o + 8, segs->p.list.v[i], vec, 1);
   }
   FILE *f = fopen(path, "wb");
   const bool ok = f && fwrite(buf, 1, size, f) == size;
   if (f) fclose(f);
   free(buf);
-  if (!ok || !write_level_visual(seg_holder->l, path, segs->p.list.n)) return -1;
+  if (!ok || !write_level_visual(segs, vec, path)) return -1;
   return segs->p.list.n;
 }
 
@@ -2212,62 +2312,46 @@ static void describe_exc(char *out, size_t n) {
 }
 
 static int import_tracks(const char *out_dir, const br_import_options *opt, char *error, size_t error_size) {
-  const br_entry *e0 = NULL;
-  cls *worlds = NULL;
-  for (size_t i = 0; i < sizeof kEntries / sizeof kEntries[0] && !e0; ++i) {
-    cls *c = find_class(kEntries[i].worlds_class);
-    if (!c->native && static_field(c, kEntries[i].world_ids_field) && method_by_name(c, kEntries[i].load_world, "(I)") &&
-        method_by_name(c, kEntries[i].level_count, "(I)I")) {
-      e0 = &kEntries[i];
-      worlds = c;
-    }
-  }
-  const br_entry kEntry = e0 ? *e0 : kEntries[0];
-  if (!e0) {
-    snprintf(error, error_size, "This is not Bike Race 8.33.0 or 8.32.0, which the track import needs (its level code was not found). To use bikes from another version or a mod, import one of those first, then use Add bikes from APK.");
+  level_code lc;
+  if (!find_level_code(&lc)) {
+    snprintf(error, error_size, "%s", BR_LEVEL_CODE_ERROR);
     return -1;
   }
-  if (init_class(worlds)) {
+  if (br_trace()) fprintf(stderr, "[br-import] level code: %s%s%s, position %s\n", lc.worlds->desc, lc.load->name, lc.load->sig, lc.vec);
+  if (init_class(lc.worlds)) {
     char e[200];
     describe_exc(e, sizeof e);
     snprintf(error, error_size, "The game's world list failed to load (%s%s%s).", e, g_err[0] ? "; " : "", g_err);
     return -1;
   }
-  field *ids_f = static_field(worlds, kEntry.world_ids_field);
-  method *load = method_by_name(worlds, kEntry.load_world, "(I)");
-  method *count = method_by_name(worlds, kEntry.level_count, "(I)I");
-  obj *ids = ids_f ? ids_f->value.l : NULL;
-  if (!ids || ids->kind != K_ARRAY || !load || !count) {
-    snprintf(error, error_size, "This is not Bike Race 8.33.0 or 8.32.0, which the track import needs (its level code was not found). To use bikes from another version or a mod, import one of those first, then use Add bikes from APK.");
+  int32_t wids[256];
+  const int world_n = world_ids(&lc, wids, 256);
+  if (!world_n) {
+    snprintf(error, error_size, "%s", BR_LEVEL_CODE_ERROR);
     return -1;
   }
   char dir[1100], path[1200];
   snprintf(dir, sizeof dir, "%s/tracks", out_dir);
   br_mkdir(out_dir);
   br_mkdir(dir);
-  snprintf(path, sizeof path, "%s/index.txt", dir);
-  FILE *index = fopen(path, "w");
-  if (!index) {
-    snprintf(error, error_size, "Cannot write to %s.", dir);
-    return -1;
-  }
+  /* The list is written once the levels are in: an import that fails leaves the last one's alone. */
+  char *lines = (char *)zalloc(64 * 4096);
+  size_t lines_n = 0;
   int written = 0, failed = 0;
   char first_fail[300] = "";
-  const int32_t *wids = (const int32_t *)ids->data;
-  for (int32_t w = 0; w < ids->len; ++w) {
+  for (int w = 0; w < world_n; ++w) {
     const int32_t world = wids[w];
-    if (world == 999 || world == 1000) continue; /* the player's own levels, live events */
     if (opt && opt->progress) {
       char msg[64];
       snprintf(msg, sizeof msg, "World %d", world);
-      opt->progress(opt->user, 0.1f + 0.85f * (float)w / (float)ids->len, msg);
+      opt->progress(opt->user, 0.1f + 0.85f * (float)w / (float)world_n, msg);
     }
     slot a[2], r;
     SETI(a[0], world);
     V->exc = NULL;
     g_err[0] = 0;
     V->budget = 400000000ull;
-    if (run(load, a, 1, &r) || !r.l) {
+    if (run(lc.load, a, 1, &r) || !r.l) {
       char e[200];
       describe_exc(e, sizeof e);
       if (!first_fail[0]) snprintf(first_fail, sizeof first_fail, "world %d: %s%s%s", world, e, g_err[0] ? "; " : "", g_err);
@@ -2275,33 +2359,43 @@ static int import_tracks(const char *out_dir, const br_import_options *opt, char
       continue;
     }
     obj *world_obj = r.l;
-    slot n;
-    if (run(count, a, 1, &n)) n.i = 0;
-    method *get = method_by_name(world_obj->c, kEntry.get_level, "(I)");
-    for (int32_t l = 0; get && l < n.i; ++l) {
+    int32_t count = -1;
+    obj *levels;
+    for (int i = 0; count < 0 && ref_field(world_obj, i, &levels); ++i) count = list_len(levels);
+    if (count <= 0) {
+      if (!first_fail[0]) snprintf(first_fail, sizeof first_fail, "world %d: no levels", world);
+      failed++;
+    }
+    for (int32_t l = 0; l < count; ++l) {
       slot ga[2], lv;
       ga[0].l = world_obj;
       SETI(ga[1], l);
       V->exc = NULL;
-      if (run(get, ga, 2, &lv) || !lv.l) {
-        failed++;
-        continue;
-      }
       char name[48];
       snprintf(name, sizeof name, "w%d_l%d.brtrack", world, l);
       snprintf(path, sizeof path, "%s/%s", dir, name);
-      const int segs = write_level(lv.l, path);
-      if (segs < 0) {
+      const int segs = run(lc.get, ga, 2, &lv) || !lv.l ? -1 : write_level(lv.l, lc.vec, path);
+      if (segs < 0 || lines_n + 64 > 64 * 4096) {
+        if (!first_fail[0]) snprintf(first_fail, sizeof first_fail, "world %d level %d", world, l + 1);
         failed++;
         continue;
       }
-      fprintf(index, "%d\t%d\t%s\t%d\n", world, l, name, segs);
+      lines_n += (size_t)snprintf(lines + lines_n, 64, "%d\t%d\t%s\t%d\n", world, l, name, segs);
       written++;
     }
   }
-  fclose(index);
   if (written == 0) {
+    free(lines);
     snprintf(error, error_size, "No tracks could be generated (%s).", first_fail[0] ? first_fail : "unknown error");
+    return -1;
+  }
+  snprintf(path, sizeof path, "%s/index.txt", dir);
+  FILE *index = fopen(path, "w");
+  const bool saved = index && fwrite(lines, 1, lines_n, index) == lines_n;
+  if (index) fclose(index);
+  free(lines);
+  if (!saved) {
+    snprintf(error, error_size, "Cannot write to %s.", dir);
     return -1;
   }
   if (failed && error) snprintf(error, error_size, "%d level(s) failed (%s)", failed, first_fail);
@@ -3581,7 +3675,7 @@ static int add_bikes(zip *zips, int zn, const char *out_dir, const char *tag, ch
   int have_n = read_bike_lines(path, &have);
   if (have_n <= 0) {
     free_bike_lines(have, have_n);
-    snprintf(error, error_size, "Import Bike Race 8.33.0 first (drop its APK on the start screen); bikes from other APKs are added to its bikes.");
+    snprintf(error, error_size, "Import Bike Race first (drop its APK on the start screen); bikes from other APKs are added to its bikes.");
     return -1;
   }
   arsc res;

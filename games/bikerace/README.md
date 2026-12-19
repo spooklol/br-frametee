@@ -133,10 +133,10 @@ how it went for a few seconds). Dropping uses the engine's
 The game's server can add a starting ramp to World 1 Level 1 (the remote flag `start_ramp_enabled`);
 the import leaves it out, as the game does without its server.
 
-The game's entry points are obfuscated names (`kEntries` in `br_import.c`, one row per version:
-world list `kb.h.h` in 8.33.0, `jb.g.h` in 8.32.0, loader `c(int)`, level count `d(int)`, level
-`a(int)`); a game update that renames them needs a row added. `BR_IMPORT_TRACE=1` logs throws and library calls answered with defaults, which is the
-place to start.
+The level code is found by its shape, not by its obfuscated names, so a new version of the game, and any
+world it adds, imports without a change here (`find_level_code` in `br_import.c`; it is `kb.h` in 8.33.0,
+`jb.g` in 8.32.0). If a future version does not import, `BR_IMPORT_TRACE=1` logs the code found, throws and
+library calls answered with defaults, which is the place to start.
 
 **Checked** with Bike Race Free 8.32.0: all 208 tracks byte-identical to tracks dumped from the running
 game (`bikerace_importcheck <out> <apk> --ref <dumped tracks>`), about 3 s. 8.33.0 gives the same 208
@@ -152,7 +152,8 @@ start and finish by dragging them with Select, or by number in its **Start** / *
 
 ## Extra worlds (not in the Android 8.33.0 APK)
 
-Listed in `tracks/extra_index.txt` (an APK re-import leaves it alone; Remove APKs deletes it):
+Listed in `tracks/extra_index.txt` (an APK re-import leaves it alone; a world the
+imported APK has too is taken from the APK; Remove APKs deletes it):
 
 - World 27 "Dunes 3", from Bike Race Plus 10.2 (Android): `python tools/plus_world.py <ag.smali> <tracks dir> 27`
   on the class apktool decodes as `com/topfreegames/bikerace/j/ag`. Drawn with the Dunes art.
@@ -256,8 +257,7 @@ not by its obfuscated names, so it works with any version of the game and with m
 
 `BR_BIKE_TRACE=1` logs what the scan found (class, fields, tables) and what failed.
 
-**Importing.** The track import needs Bike Race 8.33.0 or 8.32.0 (its level code is found by name) and writes
-the full bike list. **Add bikes from APK...** (start screen, and the **Bike Race** menu) then takes an
+**Importing.** The track import needs Bike Race 8.32.0 or newer and writes the full bike list. **Add bikes from APK...** (start screen, and the **Bike Race** menu) then takes an
 APK of any version or a mod and appends every bike that looks new: stats, layout or art unlike every
 bike already listed. Nothing is replaced: a mod that changes a bike under its old id (most do) gives
 a new entry with the name the mod gives it and the APK file after it, such as `Vortex Bike (vortex)`

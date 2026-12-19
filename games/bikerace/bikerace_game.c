@@ -1105,7 +1105,8 @@ static void load_index(const ft_engine_api *engine) {
   g_index_count = 0;
   load_bikes(engine); /* the import writes bikes.txt next to the tracks */
   /* index.txt is the APK import's list; extra_index.txt lists worlds from elsewhere (world 27 from Bike
-   * Race Plus, see tools/plus_world.py), which a re-import leaves alone. */
+   * Race Plus, see tools/plus_world.py), which a re-import leaves alone. A world the APK has too is the
+   * APK's: its extra entries are skipped. */
   static const char *const lists[] = {"tracks/index.txt", "tracks/extra_index.txt"};
   for (size_t li = 0; li < sizeof(lists) / sizeof(lists[0]); ++li) {
     char path[1024];
@@ -1121,7 +1122,10 @@ static void load_index(const ft_engine_api *engine) {
         next = strchr(line, '\n');
         if (next) *next++ = '\0';
         index_entry e = {0};
-        if (sscanf(line, "%d\t%d\t%47s\t%d", &e.world, &e.level, e.file, &e.segs) >= 3) g_index[g_index_count++] = e;
+        if (sscanf(line, "%d\t%d\t%47s\t%d", &e.world, &e.level, e.file, &e.segs) < 3) continue;
+        bool listed = false;
+        for (int i = 0; i < g_index_count && !listed; ++i) listed = g_index[i].world == e.world && g_index[i].level == e.level;
+        if (!listed) g_index[g_index_count++] = e;
       }
       free(text);
     }
@@ -4521,10 +4525,10 @@ static void remove_imported(const ft_engine_api *engine) {
 static void remove_apks_button(const ft_engine_api *engine) {
   if (igButton("Remove APKs", (ImVec2_c){0.f, 0.f})) igOpenPopup_Str("Remove imported APKs?", 0);
   if (igIsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-    igSetTooltip("Remove everything imported: the 8.32.0 APK's tracks and art, and the bikes added from other APKs.");
+    igSetTooltip("Remove everything imported: the game's tracks and art, and the bikes added from other APKs.");
   if (igBeginPopupModal("Remove imported APKs?", NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
-    igTextUnformatted("This removes the imported tracks, art and bikes, the 8.32.0 APK's and every", NULL);
-    igTextUnformatted("added APK's. Your projects are not touched. Import the 8.32.0 APK again to", NULL);
+    igTextUnformatted("This removes the imported tracks, art and bikes, the game's and every", NULL);
+    igTextUnformatted("added APK's. Your projects are not touched. Import the game's APK again to", NULL);
     igTextUnformatted("get them back.", NULL);
     igSpacing();
     if (igButton("Remove", (ImVec2_c){120.f, 0.f})) {
@@ -4666,8 +4670,8 @@ static void setup_panel(const ft_engine_api *engine) {
   igSpacing();
   igPushTextWrapPos(0.f);
   igTextColored((ImVec4_c){1.0f, 0.82f, 0.35f, 1.0f},
-                "The first import must be Bike Race 8.32.0 (the unmodded game). Other versions and mods do not work here.");
-  igTextDisabled("Once 8.32.0 is imported, use \"Add bikes from APK...\" on the start screen for bikes from any version or mod.");
+                "The first import must be the unmodded game, Bike Race 8.32.0 or newer. Older versions and mods do not work here.");
+  igTextDisabled("Once it is imported, use \"Add bikes from APK...\" on the start screen for bikes from any version or mod.");
   igPopTextWrapPos();
   igSpacing();
 
@@ -4679,7 +4683,7 @@ static void setup_panel(const ft_engine_api *engine) {
   const bool busy = g_import.state == IMPORT_RUNNING;
   ImDrawList_AddRectFilled(dl, lo, hi, rgba(0.13f, 0.15f, 0.18f, 1.f), 6.f, 0);
   ImDrawList_AddRect(dl, lo, hi, busy ? rgba(0.55f, 0.7f, 1.f, 1.f) : rgba(0.45f, 0.48f, 0.55f, 1.f), 6.f, 0, 1.5f);
-  const char *title = busy ? "Reading the game's levels..." : "Drop the Bike Race 8.32.0 APK here";
+  const char *title = busy ? "Reading the game's levels..." : "Drop the Bike Race APK here (8.32.0 or newer)";
   const char *sub = busy ? "" : "base.apk, or a .apks / .xapk bundle";
   const ImVec2_c ts = igCalcTextSize(title, NULL, false, -1.f), ss = igCalcTextSize(sub, NULL, false, -1.f);
   ImDrawList_AddText_Vec2(dl, (ImVec2_c){lo.x + (width - ts.x) * 0.5f, lo.y + height * 0.5f - ts.y}, rgba(0.92f, 0.92f, 0.92f, 1.f), title, NULL);
@@ -4689,7 +4693,7 @@ static void setup_panel(const ft_engine_api *engine) {
 
   if (busy) igBeginDisabled(true);
   if (igButton("Choose APK...", (ImVec2_c){0.f, 0.f}) && engine->open_file_dialog)
-    engine->open_file_dialog("Bike Race 8.32.0 APK", "apk,apks,xapk", import_dialog_done, (void *)engine);
+    engine->open_file_dialog("Bike Race APK (8.32.0 or newer)", "apk,apks,xapk", import_dialog_done, (void *)engine);
   if (busy) igEndDisabled();
   igSpacing();
   import_status();
@@ -4748,9 +4752,9 @@ static void splash(const ft_engine_api *engine, void **context, const ft_ui_fram
   const bool import_busy = g_import.state == IMPORT_RUNNING;
   if (import_busy) igBeginDisabled(true);
   if (igButton("Import tracks from APK...", (ImVec2_c){0.f, 0.f}) && engine->open_file_dialog)
-    engine->open_file_dialog("Bike Race 8.32.0 APK", "apk,apks,xapk", import_dialog_done, (void *)engine);
+    engine->open_file_dialog("Bike Race APK (8.32.0 or newer)", "apk,apks,xapk", import_dialog_done, (void *)engine);
   if (igIsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-    igSetTooltip("Refresh tracks, art and bikes from Bike Race 8.32.0. This also removes the bikes added\n"
+    igSetTooltip("Refresh tracks, art and bikes from Bike Race 8.32.0 or newer. This also removes the bikes added\n"
                  "from other APKs; add them again afterwards if you want them.");
   igSameLine(0.f, 8.f);
   if (igButton("Add bikes from APK...", (ImVec2_c){0.f, 0.f}) && engine->open_file_dialog)
@@ -4940,8 +4944,8 @@ static void ui(ft_game *game, const ft_ui_frame *frame) {
   if (igMenuItem_Bool("Open blank level", NULL, false, game->engine->request_level != NULL)) game->engine->request_level(BR_BLANK_ID);
   /* (new tracks show in the track list on the start screen) */
   if (igMenuItem_Bool("Import tracks from APK...", NULL, false, game->engine->open_file_dialog && g_import.state != IMPORT_RUNNING))
-    game->engine->open_file_dialog("Bike Race 8.32.0 APK", "apk,apks,xapk", menu_import_dialog_done, (void *)game->engine);
-  /* bikes from any version or mod, added to those of the 8.32.0 import */
+    game->engine->open_file_dialog("Bike Race APK (8.32.0 or newer)", "apk,apks,xapk", menu_import_dialog_done, (void *)game->engine);
+  /* bikes from any version or mod, added to those of the game's import */
   if (igMenuItem_Bool("Add bikes from APK...", NULL, false,
                       game->engine->open_file_dialog && g_import.state != IMPORT_RUNNING && br_bikes_imported()))
     game->engine->open_file_dialog("Bike Race APK (any version or mod)", "apk,apks,xapk", menu_add_bikes_dialog_done, (void *)game->engine);

@@ -12,7 +12,7 @@ For a full overview, look at the original repo.
 
 ## Getting started
 
-1. Get the Bike Race **8.32.0** APK from your own phone (the start screen explains how, with an APK
+1. Get the Bike Race APK (**8.32.0 or newer**) from your own phone (the start screen explains how, with an APK
    extractor app or `adb`). FrameTee-BR ships no game files: it reads the levels, bikes and art from
    your copy of the game.
 2. Start FrameTee-BR, pick Bike Race, and drop the APK onto the window (or click **Choose APK...**).
