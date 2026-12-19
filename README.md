@@ -6,6 +6,8 @@ It's based on the Android version of Bike Race and supports all main and modded 
 
 It also supports UCLs (user created levels): every UCL map on the breaddev server can be opened in FrameTee and ridden with all bikes, including almost all bikes from modded versions of the game added with apks.
 
+For a full overview, look at the original repo.
+
 > **Note:** This project is a work in progress.
 
 ## Getting started
