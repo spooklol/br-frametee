@@ -675,7 +675,7 @@ static uint64_t schema_hash(const ft_input_schema *schema) {
     hash = hash_u32(hash, (uint32_t)field->kind);
     /* Editor visibility does not alter the stored record or its semantics and
      * must therefore not invalidate an otherwise compatible project. */
-    hash = hash_u32(hash, field->flags & ~FT_INPUT_FLAG_EDITOR_HIDDEN);
+    hash = hash_u32(hash, field->flags & ~(FT_INPUT_FLAG_EDITOR_HIDDEN | FT_INPUT_FLAG_RECORDING_MOUSE_X));
     hash = hash_u32(hash, (uint32_t)field->min_value);
     hash = hash_u32(hash, (uint32_t)field->max_value);
     hash = hash_u32(hash, (uint32_t)field->default_value);

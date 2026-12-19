@@ -48,8 +48,15 @@ static void ui_apply_interface_size(void);
 // would otherwise be restored by the menus still open around the setting as they close.
 static bool g_interface_size_changed = false;
 
-// The name a Save As dialog starts with, derived from the active level.
+// The name a Save As dialog starts with: the game's suggestion for the project as it is (its level
+// and run, say), otherwise the active level's name.
 static void project_default_file_name(ui_handler_t *ui, char *out, size_t out_size) {
+  char suggested[200];
+  if (game_host_ready(&ui->gfx_handler->game_host) &&
+      gh_project_file_name(&ui->gfx_handler->game_host, suggested, sizeof(suggested))) {
+    snprintf(out, out_size, "%s.tasp", suggested);
+    return;
+  }
   const char *level_name = (ui->loaded_level_name[0] != '\0') ? ui->loaded_level_name : "unnamed_level";
   snprintf(out, out_size, "%s.tasp", level_name);
 }
@@ -1324,7 +1331,11 @@ void on_camera_update(gfx_handler_t *handler, bool hovered, float intra) {
   float scroll_y = 0.0f;
   if (keybinds_is_view_action_pressed(&handler->user_interface.keybinds, ACTION_ZOOM_IN, true, hovered)) scroll_y = 1.0f;
   if (keybinds_is_view_action_pressed(&handler->user_interface.keybinds, ACTION_ZOOM_OUT, true, hovered)) scroll_y = -1.0f;
+  // A directed camera that frames the view itself (zooming with speed) gets the wheel as a scale on
+  // top of its own zoom, eased like the free camera's.
+  static float directed_scale = 1.0f, directed_scale_wanted = 1.0f;
   if (scroll_y != 0.0f) {
+    directed_scale_wanted = glm_clamp(directed_scale_wanted / (1.0f + scroll_y * 0.1f), 0.2f, 5.0f);
     // (a larger zoom shows more)
     float zoom_factor = 1.0f + scroll_y * 0.1f;
     camera->zoom_wanted /= zoom_factor;
@@ -1332,6 +1343,7 @@ void on_camera_update(gfx_handler_t *handler, bool hovered, float intra) {
   }
   float smoothing_factor = 1.0f - expf(-10.0f * io->DeltaTime); // Adjust 10.0f for speed
   camera->zoom = camera->zoom + (camera->zoom_wanted - camera->zoom) * smoothing_factor;
+  directed_scale += (directed_scale_wanted - directed_scale) * smoothing_factor;
 
   float viewport_ratio = (float)handler->viewport[0] / (float)handler->viewport[1];
   float map_ratio = handler->world_width / handler->world_height;
@@ -1382,9 +1394,16 @@ void on_camera_update(gfx_handler_t *handler, bool hovered, float intra) {
 
     ft_camera view;
     engine_api_camera_get(&view);
+    const float zoom_before = view.zoom;
     if (gh_camera_update(host, &frame, &view)) {
       if (handler->world_width > 0.f) camera->pos[0] = view.position.x / handler->world_width;
       if (handler->world_height > 0.f) camera->pos[1] = view.position.y / handler->world_height;
+      // A directed camera may also frame the view (a game whose camera zooms with speed). Games
+      // that leave zoom untouched keep the user's.
+      if (view.zoom > 0.f && view.zoom != zoom_before) {
+        camera->zoom_wanted = glm_clamp(view.zoom * directed_scale, camera_rig_min_zoom(handler), camera_rig_max_zoom(handler));
+        camera->zoom = camera->zoom_wanted;
+      }
       camera->is_dragging = false;
       return;
     }
@@ -1423,6 +1442,9 @@ void camera_init(camera_t *camera) {
 void ui_init_config(ui_handler_t *ui) {
   ui->mouse_sens = 200.f;
   ui->mouse_max_distance = 400.f;
+  ui->mouse_axis_enabled = true;
+  ui->mouse_axis_sens = 1.4285f;
+  ui->mouse_axis_pending = 0.0;
   ui->vsync = true;
   ui->fps_limit = 0;
   ui->frames_in_flight = 2;

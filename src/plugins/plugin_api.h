@@ -219,6 +219,13 @@ struct tas_api_t {
   // Where the level is drawn, in the screen coordinates screen_to_world takes:
   // also right while the interface is down (Tab).
   void (*get_viewport_rect)(float *x, float *y, float *w, float *h);
+
+  // Keys (ImGuiKey values) the plugin takes over while the mouse is over the
+  // viewport: there the editor's own binds on them do not fire, so a plugin that
+  // edits the level can use Delete without also deleting the selected snippets.
+  // Kept until the next call; a count of 0 gives them back. One plugin holds the
+  // claim at a time (the last to call), and it is released when that plugin unloads.
+  void (*claim_viewport_keys)(const int *keys, int count);
 };
 
 // A plugin's name, author, version and description come from the manifest
@@ -238,7 +245,7 @@ struct tas_api_t {
 // host refuses anything else, exactly as it does for game modules.
 //
 // Bump this whenever the structs, the exports, or the meaning of either change.
-#define FRAMETEE_PLUGIN_ABI_VERSION 12u
+#define FRAMETEE_PLUGIN_ABI_VERSION 13u
 #define GET_PLUGIN_ABI_VERSION_FUNC_NAME "plugin_abi_version"
 typedef uint32_t (*plugin_abi_version_func)(void);
 

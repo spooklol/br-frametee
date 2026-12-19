@@ -15,6 +15,7 @@
 #include <system/config.h>
 #include <system/include_cimgui.h>
 #include <system/input.h>
+#include <plugins/api_impl.h>
 
 static int wheel_direction(ImGuiKey key) {
   if (key == INPUT_KEY_WHEEL_UP) return 1;
@@ -179,6 +180,7 @@ void keybinds_clear_action(keybind_manager_t *kb, action_t action) {
 bool keybinds_is_action_pressed(keybind_manager_t *kb, action_t action, bool repeat) {
   for (int i = 0; i < kb->bind_count; i++) {
     if (kb->bindings[i].action_id == action) {
+      if (api_viewport_key_claimed((int)kb->bindings[i].combo.key)) continue; /* a plugin's, over the viewport */
       if (is_key_combo_pressed(&kb->bindings[i].combo, repeat)) return true;
     }
   }
@@ -308,6 +310,9 @@ void keybinds_init(keybind_manager_t *manager) {
   set_action_info(manager, ACTION_ENABLE_LINKED_COPY, "enable_linked_copy", "Enable Linked Input Copy", "");
   set_action_info(manager, ACTION_DISABLE_LINKED_COPY, "disable_linked_copy", "Disable Linked Input Copy", "");
   set_action_info(manager, ACTION_RELEASE_LINKED_KEYS, "reset_linked_inputs", "Reset Linked Inputs", "");
+  // Listed under Recording by keybinds_bind_game for a game with savestates, and not at all otherwise.
+  set_action_info(manager, ACTION_SAVESTATE_SAVE, "savestate_save", "Savestate", "");
+  set_action_info(manager, ACTION_SAVESTATE_LOAD, "savestate_load", "Load Savestate", "");
   set_action_info(manager, ACTION_ZOOM_IN, "zoom_in", "Zoom in", "Camera");
   set_action_info(manager, ACTION_ZOOM_OUT, "zoom_out", "Zoom out", "Camera");
   set_action_info(manager, ACTION_CYCLE_CAMERA_MODE, "cycle_camera_mode", "Cycle Camera Mode", "Camera");
@@ -365,6 +370,10 @@ void keybinds_init(keybind_manager_t *manager) {
   keybinds_add(manager, ACTION_CANCEL_RECORDING, (key_combo_t){ImGuiKey_F4, false, false, false});
   keybinds_add(manager, ACTION_TOGGLE_LINKED_COPY, (key_combo_t){ImGuiKey_R, false, false, false});
   keybinds_add(manager, ACTION_RELEASE_LINKED_KEYS, (key_combo_t){ImGuiKey_R, false, false, true});
+  // The mouse's side buttons, which Previous/Next Frame also have by default: for a game with
+  // savestates the savestate wins (see keybinds_process_inputs).
+  keybinds_add(manager, ACTION_SAVESTATE_SAVE, (key_combo_t){ImGuiKey_MouseX2, false, false, false});
+  keybinds_add(manager, ACTION_SAVESTATE_LOAD, (key_combo_t){ImGuiKey_MouseX1, false, false, false});
   keybinds_add(manager, ACTION_ZOOM_IN, (key_combo_t){ImGuiKey_Equal, false, false, false});
   keybinds_add(manager, ACTION_ZOOM_IN, (key_combo_t){INPUT_KEY_WHEEL_UP, false, false, false});
   keybinds_add(manager, ACTION_ZOOM_OUT, (key_combo_t){ImGuiKey_Minus, false, false, false});
@@ -453,7 +462,13 @@ void keybinds_bind_game(keybind_manager_t *manager, const game_host_t *host) {
                                                    ACTION_DISABLE_LINKED_COPY, ACTION_RELEASE_LINKED_KEYS};
   for (size_t i = 0; i < sizeof(linked_engine_actions) / sizeof(linked_engine_actions[0]); ++i)
     manager->action_infos[linked_engine_actions[i]].category[0] = '\0';
+  manager->action_infos[ACTION_SAVESTATE_SAVE].category[0] = '\0';
+  manager->action_infos[ACTION_SAVESTATE_LOAD].category[0] = '\0';
   if (!host || !game_host_ready(host)) return;
+  if (game_has_cap(host, FT_CAP_SAVESTATES)) {
+    snprintf(manager->action_infos[ACTION_SAVESTATE_SAVE].category, sizeof(manager->action_infos[0].category), "Recording");
+    snprintf(manager->action_infos[ACTION_SAVESTATE_LOAD].category, sizeof(manager->action_infos[0].category), "Recording");
+  }
 
   const ft_input_schema *schema = game_input_schema(host);
   if (!schema || !schema->controls) return;
@@ -509,6 +524,31 @@ void keybinds_cleanup(keybind_manager_t *manager) {
   manager->bindings = NULL;
   manager->bind_count = 0;
   manager->bind_capacity = 0;
+}
+
+static bool combo_bound_to(const keybind_manager_t *kb, const key_combo_t *combo, action_t action) {
+  for (int i = 0; i < kb->bind_count; ++i) {
+    const key_combo_t *other = &kb->bindings[i].combo;
+    if (kb->bindings[i].action_id == action && other->key == combo->key && other->ctrl == combo->ctrl &&
+        other->alt == combo->alt && other->shift == combo->shift)
+      return true;
+  }
+  return false;
+}
+
+// Previous/Next Frame, but not through a combo a savestate also has (by default both have the
+// mouse's side buttons): for a game with savestates the savestate wins.
+static bool frame_step_pressed(ui_handler_t *ui, action_t action) {
+  keybind_manager_t *kb = &ui->keybinds;
+  const bool savestates = game_has_cap(&ui->gfx_handler->game_host, FT_CAP_SAVESTATES);
+  for (int i = 0; i < kb->bind_count; ++i) {
+    const keybind_entry_t *bind = &kb->bindings[i];
+    if (bind->action_id != action) continue;
+    if (savestates && (combo_bound_to(kb, &bind->combo, ACTION_SAVESTATE_SAVE) || combo_bound_to(kb, &bind->combo, ACTION_SAVESTATE_LOAD)))
+      continue;
+    if (is_key_combo_pressed(&bind->combo, true)) return true;
+  }
+  return false;
 }
 
 void keybinds_process_inputs(ui_handler_t *ui) {
@@ -568,12 +608,12 @@ void keybinds_process_inputs(ui_handler_t *ui) {
     }
   }
 
-  if (!camera_clock && keybinds_is_action_pressed(kb, ACTION_PREV_FRAME, true)) {
+  if (!camera_clock && frame_step_pressed(ui, ACTION_PREV_FRAME)) {
     ts->is_playing = false;
     interaction_update_mouse(ts);
     model_advance_tick(ts, -1);
   }
-  if (!camera_clock && keybinds_is_action_pressed(kb, ACTION_NEXT_FRAME, true)) {
+  if (!camera_clock && frame_step_pressed(ui, ACTION_NEXT_FRAME)) {
     ts->is_playing = false;
     interaction_apply_linked_inputs(ui);
     interaction_update_mouse(ts);
@@ -597,6 +637,12 @@ void keybinds_process_inputs(ui_handler_t *ui) {
   if (keybinds_is_action_pressed(kb, ACTION_RELEASE_LINKED_KEYS, false)) interaction_release_linked_keys(ts);
 
   if (keybinds_is_action_pressed(kb, ACTION_CYCLE_CAMERA_MODE, false)) ui_cycle_camera_mode(ui);
+
+  // Savestates work while recording too: loading one is how a run is retried from a point.
+  if (!camera_clock && game_has_cap(&ui->gfx_handler->game_host, FT_CAP_SAVESTATES)) {
+    if (keybinds_is_action_pressed(kb, ACTION_SAVESTATE_SAVE, false)) interaction_save_state(ts);
+    if (keybinds_is_action_pressed(kb, ACTION_SAVESTATE_LOAD, false)) interaction_load_state(ts);
+  }
 
   if (ts->recording) return;
 
@@ -784,6 +830,26 @@ void keybinds_render_settings_window(ui_handler_t *ui) {
   if (engine_input_cursor_field() >= 0 && igCollapsingHeader_TreeNodeFlags("Aim Settings", ImGuiTreeNodeFlags_DefaultOpen)) {
     if (igDragFloat("Sensitivity", &ui->mouse_sens, 0.5f, 1.0f, 1000.0f, "%.1f", 0)) config_save(ui);
     if (igDragFloat("Max Distance", &ui->mouse_max_distance, 1.0f, 0.0f, 2000.0f, "%.1f", 0)) config_save(ui);
+  }
+
+  const int mouse_field = engine_input_mouse_x_field();
+  const ft_input_schema *mouse_schema = game_input_schema(&ui->gfx_handler->game_host);
+  if (mouse_field >= 0 && mouse_schema && (uint32_t)mouse_field < mouse_schema->field_count) {
+    char header[96];
+    snprintf(header, sizeof(header), "Mouse %s", mouse_schema->fields[mouse_field].display_name);
+    if (igCollapsingHeader_TreeNodeFlags(header, ImGuiTreeNodeFlags_DefaultOpen)) {
+      if (igCheckbox("Turn with the mouse while recording", &ui->mouse_axis_enabled)) config_save(ui);
+      if (igIsItemHovered(0))
+        igSetTooltip("Moving the mouse left turns %s one way and right the other, from what it is when recording\n"
+                     "starts. The mouse is captured while recording (Esc stops recording).",
+                     mouse_schema->fields[mouse_field].display_name);
+      igBeginDisabled(!ui->mouse_axis_enabled);
+      if (igDragFloat("Per 100 pixels", &ui->mouse_axis_sens, 0.05f, 0.1f, 200.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+        config_save(ui);
+      if (igIsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        igSetTooltip("How much 100 pixels of mouse movement turn it (for Bike Race, degrees of tilt).");
+      igEndDisabled();
+    }
   }
 
   for (int cat_idx = 0; cat_idx < manager->action_count; ++cat_idx) {

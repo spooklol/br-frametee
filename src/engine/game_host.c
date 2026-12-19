@@ -162,6 +162,8 @@ static bool validate_module(const ft_game_module *m, char *error, size_t error_s
            field->max_value);
     if ((field->flags & FT_INPUT_FLAG_RECORDING_CURSOR) && field->kind != FT_INPUT_VEC2)
       FAIL("input field '%s' requests cursor recording but is not VEC2", field->id);
+    if ((field->flags & FT_INPUT_FLAG_RECORDING_MOUSE_X) && field->kind != FT_INPUT_FLOAT)
+      FAIL("input field '%s' requests mouse recording but is not FLOAT", field->id);
     for (uint32_t previous = 0; previous < i; ++previous)
       if (strcmp(m->input_schema->fields[previous].id, field->id) == 0) FAIL("duplicate input field id '%s'", field->id);
   }
@@ -233,7 +235,7 @@ static bool validate_module(const ft_game_module *m, char *error, size_t error_s
   }
   const uint32_t known_caps = FT_CAP_DYNAMIC_PLAYERS | FT_CAP_LINKED_INPUTS | FT_CAP_WORLD_SERIALIZE | FT_CAP_LEVEL_FROM_MEMORY |
                               FT_CAP_TIMELINE_EVENTS | FT_CAP_EXPORTERS | FT_CAP_RENDERS_LEVEL | FT_CAP_HEADLESS |
-                              FT_CAP_HOSTS_STARTING_STATE | FT_CAP_RECORDINGS;
+                              FT_CAP_HOSTS_STARTING_STATE | FT_CAP_RECORDINGS | FT_CAP_SAVESTATES;
   if (m->constraints.caps & ~known_caps) FAIL("declares unknown capability bits 0x%x", m->constraints.caps & ~known_caps);
   if ((m->constraints.caps & FT_CAP_DYNAMIC_PLAYERS) && (!m->world_add_player || !m->world_remove_player))
     FAIL("advertises dynamic players without add/remove entry points");
@@ -881,6 +883,13 @@ bool gh_world_audio(game_host_t *host, const ft_world *world, ft_audio_step *out
 bool gh_event_audio(game_host_t *host, const ft_timeline_event *event, ft_audio_sound *out) {
   REQUIRE_GAME(false);
   return m->event_audio && m->event_audio(host->instance, event, out);
+}
+
+bool gh_project_file_name(game_host_t *host, char *out, size_t out_size) {
+  REQUIRE_GAME(false);
+  if (!out || out_size == 0 || !m->project_file_name) return false;
+  out[0] = '\0';
+  return m->project_file_name(host->instance, out, out_size) && out[0] != '\0';
 }
 
 bool gh_audio_spatialize(game_host_t *host, int world_index, const ft_audio_sound *sound, float gain[2]) {

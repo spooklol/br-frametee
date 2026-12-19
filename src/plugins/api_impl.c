@@ -592,6 +592,33 @@ static void api_draw_stroke_world(const vec2 *points, uint32_t count, vec4 color
   renderer_submit_stroke(g_ui_handler_for_api->gfx_handler, 10.0f, buffer, count, width_px, false);
 }
 
+#define CLAIMED_KEYS_MAX 16
+static int g_claimed_keys[CLAIMED_KEYS_MAX];
+static int g_claimed_key_count;
+static const void *g_claimed_keys_owner;
+
+static void api_claim_viewport_keys(const int *keys, int count) {
+  if (!keys || count < 0) count = 0;
+  if (count > CLAIMED_KEYS_MAX) count = CLAIMED_KEYS_MAX;
+  for (int i = 0; i < count; ++i) g_claimed_keys[i] = keys[i];
+  g_claimed_key_count = count;
+  g_claimed_keys_owner = count ? plugin_manager_running_plugin() : NULL;
+}
+
+bool api_viewport_key_claimed(int key) {
+  if (!g_claimed_key_count || !g_ui_handler_for_api || !g_ui_handler_for_api->viewport_hovered) return false;
+  for (int i = 0; i < g_claimed_key_count; ++i)
+    if (g_claimed_keys[i] == key) return true;
+  return false;
+}
+
+void api_release_viewport_keys(const void *owner) {
+  if (owner && owner == g_claimed_keys_owner) {
+    g_claimed_key_count = 0;
+    g_claimed_keys_owner = NULL;
+  }
+}
+
 static void api_get_viewport_rect(float *x, float *y, float *w, float *h) {
   *x = g_ui_handler_for_api->viewport_window_pos.x;
   *y = g_ui_handler_for_api->viewport_window_pos.y;
@@ -671,5 +698,6 @@ tas_api_t api_init(ui_handler_t *ui_handler) {
       .get_group_track = api_get_group_track,
       .draw_stroke_world = api_draw_stroke_world,
       .get_viewport_rect = api_get_viewport_rect,
+      .claim_viewport_keys = api_claim_viewport_keys,
   };
 }

@@ -23,6 +23,9 @@
 #include <user_interface/timeline/timeline_recordings.h>
 #include <user_interface/camera/camera_rig.h>
 #include <user_interface/camera/camera_window.h>
+#include <user_interface/camera/camera_timeline.h>
+#include <user_interface/render/render_profile.h>
+#include <engine/game_host.h>
 
 #define GLFW_INCLUDE_NONE
 #define GLFW_INCLUDE_VULKAN
@@ -295,6 +298,56 @@ static void setup_benchmark_groups(ui_handler_t *ui, int target_groups) {
   log_info("Benchmark", "Setup %d groups in %.2f ms", target_groups, (t1 - t0) * 1000.0);
 }
 
+// --render-set and --render-game-camera: change only this render, not the project file.
+static void apply_video_overrides(gfx_handler_t *h, const char **sets, int set_count, bool game_camera, bool level_start) {
+  ui_handler_t *ui = &h->user_interface;
+  // A stored starting world is the game's memory as it was saved, which a later build may read
+  // differently; the level and the tracks' overrides are what it was made from.
+  if (level_start)
+    for (int group = 0; group < ui->timeline.group_count; ++group) model_rebuild_group_start(&ui->timeline, group);
+  for (int k = 0; k < set_count; ++k) {
+    const char *eq = strchr(sets[k], '=');
+    if (!eq) continue;
+    const char *value = eq + 1;
+    bool found = false;
+    for (unsigned i = 0; i < gh_setting_count(&h->game_host); ++i) {
+      const ft_setting_desc *desc = gh_setting_desc(&h->game_host, i);
+      if (!desc || !desc->id || strlen(desc->id) != (size_t)(eq - sets[k]) || strncmp(desc->id, sets[k], eq - sets[k])) continue;
+      ft_value v;
+      memset(&v, 0, sizeof(v));
+      v.kind = desc->kind;
+      if (desc->kind == FT_VALUE_BOOL) v.as.b = !strcmp(value, "1") || !strcmp(value, "true") || !strcmp(value, "on");
+      else if (desc->kind == FT_VALUE_INT) v.as.i = atoi(value);
+      else if (desc->kind == FT_VALUE_FLOAT) v.as.f = (float)atof(value);
+      render_setting_set(ui, RENDER_TARGET_VIDEO, i, &v);
+      found = true;
+    }
+    if (!found) log_error("Main", "--render-set: the game has no render setting '%.*s'", (int)(eq - sets[k]), sets[k]);
+  }
+  if (game_camera) {
+    const float view_scale = ui->camera_timeline.view_scale;
+    camera_timeline_default(&ui->camera_timeline);
+    ui->camera_timeline.view_scale = view_scale;
+    h->renderer.camera.mode = 0;
+  }
+}
+
+// Runs from the command line (--check-finish, --render-video) have nobody to answer Bike Race's "Bike mismatch"
+// box: bikerace.dll's br_edit_fix_bikes puts each track back on the bike saved with it, so a run made before bikes
+// were added in another order (or re-imported) still replays on its own bike.
+// --saved-bike-stats: a bike whose stats changed since the run was saved rides the saved stats instead.
+static bool g_saved_bike_stats = false;
+static void fix_saved_bikes(void) {
+#ifdef _WIN32
+  typedef int (*fix_fn)(void);
+  HMODULE module = GetModuleHandleA("bikerace.dll");
+  fix_fn fix = module ? (fix_fn)(void (*)(void))GetProcAddress(module, g_saved_bike_stats ? "br_edit_fix_bikes_saved"
+                                                                                           : "br_edit_fix_bikes") : NULL;
+  int fixed = fix ? fix() : 0;
+  if (fixed > 0) log_info("Main", "Put %d track(s) back on the bike saved with them.", fixed);
+#endif
+}
+
 int main(int argc, char **argv) {
   // Renders the level for a few frames, writes the viewport to a file and
   // exits. This is how a render gets checked without a person looking at it.
@@ -316,6 +369,10 @@ int main(int argc, char **argv) {
   const char *video_path = NULL;
   const char *video_progress_path = NULL;
   bool video_range_given = false;
+  const char *video_sets[32]; // --render-set id=value: the video's render settings, over the project's
+  int video_set_count = 0;
+  bool video_game_camera = false; // --render-game-camera: no camera keys, the game's first camera mode
+  bool video_level_start = false; // --render-level-start: each group starts from the level and its tracks' overrides
   video_export_options_t video_cli;
   video_export_defaults(&video_cli);
   // DDNet's benchmark_quit for a demo: its frame times for so many seconds, in
@@ -334,6 +391,7 @@ int main(int argc, char **argv) {
 
   bool show_help = false;
   bool check_finish = false;
+  const char *ghost_out = NULL; // --ghost-out: with --check-finish, also write the run as ghost poses
 
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--headless") == 0) {
@@ -382,6 +440,8 @@ int main(int argc, char **argv) {
       }
     } else if (strcmp(argv[i], "--screenshot") == 0 && i + 1 < argc) {
       screenshot_path = argv[++i];
+    } else if (strcmp(argv[i], "--saved-bike-stats") == 0) {
+      g_saved_bike_stats = true;
     } else if (strcmp(argv[i], "--render-video") == 0 && i + 1 < argc) {
       video_path = argv[++i];
     } else if (strcmp(argv[i], "--render-worker") == 0) {
@@ -406,6 +466,13 @@ int main(int argc, char **argv) {
       video_cli.quality_mode = 1; video_cli.bitrate_kbps = atoi(argv[++i]);
     } else if (strcmp(argv[i], "--render-depth") == 0 && i + 1 < argc) {
       video_cli.bit_depth = atoi(argv[++i]);
+    } else if (strcmp(argv[i], "--render-set") == 0 && i + 1 < argc) {
+      if (video_set_count < 32) video_sets[video_set_count++] = argv[i + 1];
+      ++i;
+    } else if (strcmp(argv[i], "--render-game-camera") == 0) {
+      video_game_camera = true;
+    } else if (strcmp(argv[i], "--render-level-start") == 0) {
+      video_level_start = true;
     } else if (strcmp(argv[i], "--render-hardware") == 0) {
       video_cli.hardware = 1;
     } else if (strcmp(argv[i], "--render-preset") == 0 && i + 1 < argc) {
@@ -434,6 +501,8 @@ int main(int argc, char **argv) {
                strcmp(argv[i], "checkfinish") == 0) {
       check_finish = true;
       g_is_headless = true;
+    } else if (strcmp(argv[i], "--ghost-out") == 0 && i + 1 < argc) {
+      ghost_out = argv[++i];
     } else if (strcmp(argv[i], "--list-games") == 0) {
       g_list_games = true;
       g_is_headless = true;
@@ -507,6 +576,7 @@ int main(int argc, char **argv) {
            "                          DDNet's benchmark_quit does, then exit\n\n"
            "Video export options (video only):\n"
            "  --render-video <path>   Render an MP4 and exit\n"
+           "  --saved-bike-stats      Bike Race: ride a bike whose stats changed since saving on its saved stats\n"
            "  --render-range <a:b>    Inclusive camera time range in seconds\n"
            "  --render-size <WxH>     Output dimensions (even numbers)\n"
            "  --render-fps <N[/D]>    Output frame rate\n"
@@ -515,10 +585,14 @@ int main(int argc, char **argv) {
            "  --render-bitrate <kbps> Target bitrate\n"
            "  --render-preset <name>  fast, medium, or slow compression\n"
            "  --render-depth <8|10>   Color depth\n"
-           "  --render-hardware       Encode on the GPU (NVENC, AMF, Quick Sync or VAAPI)\n\n"
+           "  --render-hardware       Encode on the GPU (NVENC, AMF, Quick Sync or VAAPI)\n"
+           "  --render-set <id=value> A render setting for this video, over the project's (repeatable)\n"
+           "  --render-game-camera    Ignore the project's camera keys and use the game's first camera mode\n"
+           "  --render-level-start    Start every group from the level with its tracks' overrides (the bike...)\n\n"
            "Headless options (with --level or --project):\n"
            "  --headless              Run without window or graphics\n"
            "  --check-finish          Check if the run finishes (exit 0 on finish, 1 otherwise)\n"
+           "  --ghost-out <file>      With --check-finish (Bike Race): write every tick's ghost pose to <file>\n"
            "  --help, -h              Show this help message\n");
 
     if (num_forced_plugins > 0) {
@@ -543,6 +617,7 @@ int main(int argc, char **argv) {
         return 1;
       }
       handler.user_interface.show_splash = false;
+      fix_saved_bikes();
     } else if (level_path) {
       if (g_forced_game_id) {
         int game_idx = game_host_find_id(&handler.game_host, g_forced_game_id);
@@ -587,30 +662,76 @@ int main(int argc, char **argv) {
 
     if (check_finish) {
       timeline_state_t *timeline = &handler.user_interface.timeline;
+      if (video_level_start)
+        for (int group = 0; group < timeline->group_count; ++group) model_rebuild_group_start(timeline, group);
       int max_tick = model_get_max_timeline_tick(timeline);
       bool finished = false;
       int finish_tick = -1;
       int group_index = timeline->active_group_index;
       if (group_index < 0 || group_index >= timeline->group_count) group_index = 0;
-      for (int tick = 0; tick <= max_tick; ++tick) {
+      // --ghost-out: the module's ghost pose (rider point, wheelbase angle, game units) for every tick
+      // from 0 through a short tail past the finish, as text: "ftghost 1", "bike_id <id>", "bike <name>", "finish_tick
+      // <tick or -1>", "ticks <n>", then "<x> <y> <angle>" per tick (%.9g, so the floats read back exact).
+      typedef bool (*ghost_pose_fn)(const ft_world *, float *, const char **, const char **);
+      ghost_pose_fn ghost_pose = NULL;
+      float *poses = NULL;
+      int pose_count = 0;
+      const char *bike_id = "", *bike_name = "";
+      enum { GHOST_TAIL = 30, COAST_TICKS = 600 }; // ticks kept after the finish; 10 s of coasting past the inputs
+      if (ghost_out) {
+#ifdef _WIN32
+        HMODULE module = GetModuleHandleA("bikerace.dll");
+        if (module) ghost_pose = (ghost_pose_fn)(void (*)(void))GetProcAddress(module, "br_edit_ghost_pose");
+#endif
+        if (!ghost_pose) {
+          log_error("Main", "--ghost-out needs the Bike Race module.");
+          free_cli_args(plugin_argv, plugin_arg_copies, num_plugin_arg_copies);
+          gfx_cleanup(&handler);
+          return 2;
+        }
+        poses = malloc(sizeof(float) * 3 * (size_t)(max_tick + COAST_TICKS + 1));
+      }
+      // A run may cross the finish after its last input, coasting over the line. Bike Race times that too
+      // (its saved file names do, up to 10 s of coasting), so keep simulating that long past the inputs.
+      int last_tick = max_tick;
+      for (int tick = 0; tick <= max_tick + COAST_TICKS; ++tick) {
         const ft_world *world = model_group_world_at_tick(timeline, group_index, tick);
         if (!world) continue;
+        last_tick = tick;
+        if (poses && ghost_pose(world, &poses[3 * pose_count], &bike_id, &bike_name)) ++pose_count;
+        if (finished) {
+          if (tick >= finish_tick + GHOST_TAIL) break;
+          continue;
+        }
         ft_player_view view = {.struct_size = sizeof(view)};
         if (gh_world_player_view(&handler.game_host, world, 0, &view)) {
           if (view.flags & FT_PLAYER_FINISHED) {
             finished = true;
             finish_tick = tick;
-            break;
+            if (!poses) break;
           }
         }
+      }
+      if (poses) {
+        FILE *f = fopen(ghost_out, "w");
+        if (f) {
+          fprintf(f, "ftghost 1\nbike_id %s\nbike %s\nfinish_tick %d\nticks %d\n", bike_id ? bike_id : "",
+                  bike_name ? bike_name : "", finish_tick, pose_count);
+          for (int k = 0; k < pose_count; ++k)
+            fprintf(f, "%.9g %.9g %.9g\n", poses[3 * k], poses[3 * k + 1], poses[3 * k + 2]);
+          fclose(f);
+        } else {
+          log_error("Main", "Could not write '%s'.", ghost_out);
+        }
+        free(poses);
       }
       free_cli_args(plugin_argv, plugin_arg_copies, num_plugin_arg_copies);
       gfx_cleanup(&handler);
       if (finished) {
-        printf("Run finished at tick %d\n", finish_tick);
+        printf("Run finished at tick %d (inputs end at tick %d)\n", finish_tick, max_tick);
         return 0;
       } else {
-        printf("Run did not finish (simulated to tick %d)\n", max_tick);
+        printf("Run did not finish (simulated to tick %d)\n", last_tick);
         return 1;
       }
     }
@@ -644,6 +765,7 @@ int main(int argc, char **argv) {
   if (project_path) {
     if (load_project(&handler.user_interface, project_path)) {
       handler.user_interface.show_splash = false;
+      if (video_path) fix_saved_bikes();
       if (benchmark_groups > 0) {
         setup_benchmark_groups(&handler.user_interface, benchmark_groups);
       }
@@ -679,6 +801,7 @@ int main(int argc, char **argv) {
   }
 
   if (video_path) {
+    apply_video_overrides(&handler, video_sets, video_set_count, video_game_camera, video_level_start);
     if (!video_range_given)
       camera_editor_export_range(&handler.user_interface, &video_cli.start_time, &video_cli.end_time);
     video_export_job_t *job = &handler.user_interface.video_job;
@@ -872,8 +995,9 @@ int main(int argc, char **argv) {
     // answers no input, and the cursor stays free for the dialog.
     const bool dialog_up = file_dialog_active();
     input_set_blocked(dialog_up);
+    const bool mouse_turns_field = engine_input_mouse_x_field() >= 0 && handler.user_interface.mouse_axis_enabled;
     const bool capture_recording_cursor =
-        handler.user_interface.timeline.recording && engine_input_cursor_field() >= 0 && !dialog_up;
+        handler.user_interface.timeline.recording && (engine_input_cursor_field() >= 0 || mouse_turns_field) && !dialog_up;
     input_set_mouse_captured(capture_recording_cursor);
     if (capture_recording_cursor) {
       glfwSetInputMode(handler.window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);

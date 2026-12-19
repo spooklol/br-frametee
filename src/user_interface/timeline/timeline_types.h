@@ -301,6 +301,15 @@ struct timeline_state {
   double last_update_time;
   bool recording;
   int recording_start_tick; // where the playhead was when the recording started, for discarding it
+  // Savestate (games with FT_CAP_SAVESTATES): a spot on one track that Load Savestate jumps back to.
+  // The tick is the group's own tick.
+  bool savestate_valid;
+  int savestate_group;
+  int savestate_track;
+  int savestate_tick;
+  // Where the mouse had a field it turns (FT_INPUT_FLAG_RECORDING_MOUSE_X) when saved, without the
+  // field's limits; loading while recording puts the mouse back there.
+  double savestate_mouse;
   bool is_reversing;
   bool linked_copy_input;
 

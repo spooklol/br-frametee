@@ -1,0 +1,6 @@
+# See docs/plugins.md. Read as data by the editor; nothing here is verified.
+name = "Bike Race Track Editor"
+author = "local"
+version = "1.0.0"
+description = "Edit the open track live in the viewport: drag points and lines, draw, bend, circles, start and finish. Changes ride at once and undo with Ctrl+Z. Off until Edit track is ticked."
+game = "bikerace"

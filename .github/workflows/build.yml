@@ -2,10 +2,10 @@ name: Build
 
 on:
   push:
-    branches: [ "main", "master" ]
+    branches: [ "main", "master", "br-engine" ]
     tags: [ "v*" ]
   pull_request:
-    branches: [ "main", "master" ]
+    branches: [ "main", "master", "br-engine" ]
   workflow_dispatch:
 
 jobs:
@@ -57,8 +57,9 @@ jobs:
         -DGLFW_LIBRARY_TYPE=STATIC
         -DBUILD_GAMES=ON
         -DBUILD_PLUGINS=ON
-        '-DFRAMETEE_PLUGIN_ALLOWLIST=example_c;example_cpp;physics_profiler;random_input_filler'
-        -DFRAMETEE_BUILD_TMUF=ON
+        -DFRAMETEE_GAMES=bikerace
+        -DFRAMETEE_DEFAULT_GAME=bikerace
+        '-DFRAMETEE_PLUGIN_ALLOWLIST=example_c;example_cpp;random_input_filler'
         -DFRAMETEE_BUILD_CUBE_EXAMPLE=OFF
         -DFRAMETEE_BUILD_PLATFORMER_EXAMPLE=OFF
         -DFRAMETEE_BUILD_RUST_EXAMPLE=OFF
@@ -77,21 +78,22 @@ jobs:
 
         (
           cd artifact/frametee-linux
-          test -f data/games/ddnet/shaders/map.frag.spv
-          test -f data/games/ddnet/skins/default.png
-          test -f data/games/ddnet/textures/emoticons.png
+          test -f games/bikerace.so
+          test -f data/games/bikerace/README.txt
+          # the track art's shaders, compiled from data/games/bikerace/shaders/*.glsl
+          test -f data/games/bikerace/shaders/track.vert.spv
+          test -f data/games/bikerace/shaders/track.frag.spv
+          # Bike Race tracks and thumbnail come from the user's own APK: never in a release.
+          test ! -e data/games/bikerace/tracks
+          test ! -e data/games/bikerace/thumbnail.png
           test -f data/fonts/DejaVuSans.ttf
           test -f data/fonts/DejaVuSans-LICENSE.txt
-          test -f data/games/tmuf/thumbnail.png
-          test -f data/games/tmuf/README.txt
           # A plugin is a directory holding its library, its manifest and any
           # resources it ships. The directory names the plugin on every
           # platform, and the library inside carries that name.
           test -f plugins/example_c/libexample_c.so
           test -f plugins/example_cpp/libexample_cpp.so
-          test -f plugins/physics_profiler/libphysics_profiler.so
           test -f plugins/random_input_filler/librandom_input_filler.so
-          test -f plugins/physics_profiler/plugin.toml
           test -f plugins/random_input_filler/plugin.toml
           test -z "$(find plugins -type f ! -name '*.so*' ! -name '*.toml' -print -quit)"
           test ! -d data/textures
@@ -130,8 +132,7 @@ jobs:
         done < <(find . -type f \( -name "frametee" -o -name "*.so*" \) -print)
 
         ./frametee --list-games | tee "$RUNNER_TEMP/frametee-game-modules.txt"
-        grep -Eq '^  ddnet[[:space:]]' "$RUNNER_TEMP/frametee-game-modules.txt"
-        grep -Eq '^  tmuf[[:space:]]' "$RUNNER_TEMP/frametee-game-modules.txt"
+        grep -Eq '^  bikerace[[:space:]]' "$RUNNER_TEMP/frametee-game-modules.txt"
 
     - name: Upload Artifact
       uses: actions/upload-artifact@v4
@@ -187,15 +188,16 @@ jobs:
     # These are built with only what frametee uses and installed into the
     # UCRT64 prefix, where the steps below find them like packages:
     # - x265: 8-bit with the 10-bit encoder linked in, the export's two depths
-    # - FFmpeg: the MP4 muxer, x264, x265, SVT-AV1, AAC and the hardware encoders
-    # - curl: HTTP(S) over Schannel, for the DDNet module's downloads
+    # - FFmpeg: the MP4 muxer, x264, x265, SVT-AV1, AAC and the hardware encoders,
+    #   plus the WebP decoder for the Bike Race sprites imported from the user's APK
+    # - curl: HTTP(S) over Schannel, for the Bike Race module's UCL (user created level) downloads
     # - FreeType: no HarfBuzz, PNG, Brotli, bzip2 or system zlib
     - name: Cache dependencies
       id: deps-cache
       uses: actions/cache@v4
       with:
         path: deps-ucrt64
-        key: deps-ucrt64-x265-4.3-ffmpeg-9.0.2-curl-8.22.0-freetype-2.14.3-v1
+        key: deps-ucrt64-x265-4.3-ffmpeg-9.0.2-curl-8.22.0-freetype-2.14.3-v2
 
     - name: Build dependencies
       if: steps.deps-cache.outputs.cache-hit != 'true'
@@ -243,6 +245,7 @@ jobs:
             --enable-ffnvcodec --enable-nvenc --enable-amf --enable-libvpl --enable-d3d11va --enable-dxva2 \
             --enable-encoder=libx264,libx265,libsvtav1,aac,h264_nvenc,hevc_nvenc,av1_nvenc,h264_amf,hevc_amf,av1_amf,h264_qsv,hevc_qsv,av1_qsv \
             --enable-parser=h264,hevc,av1 \
+            --enable-decoder=webp \
             --enable-muxer=mp4 --enable-protocol=file
           make -j"$(nproc)"
           make install DESTDIR="$stage"
@@ -276,8 +279,9 @@ jobs:
         -DCMAKE_BUILD_TYPE=Release
         -DBUILD_GAMES=ON
         -DBUILD_PLUGINS=ON
-        '-DFRAMETEE_PLUGIN_ALLOWLIST=example_c;example_cpp;physics_profiler;random_input_filler'
-        -DFRAMETEE_BUILD_TMUF=ON
+        -DFRAMETEE_GAMES=bikerace
+        -DFRAMETEE_DEFAULT_GAME=bikerace
+        '-DFRAMETEE_PLUGIN_ALLOWLIST=example_c;example_cpp;random_input_filler'
         -DFRAMETEE_BUILD_CUBE_EXAMPLE=OFF
         -DFRAMETEE_BUILD_PLATFORMER_EXAMPLE=OFF
         -DFRAMETEE_BUILD_RUST_EXAMPLE=OFF
@@ -341,7 +345,8 @@ jobs:
         # directory. The WinSSL build uses Windows' Schannel trust store, so a
         # release does not depend on /ucrt64/etc/ssl existing on the end-user
         # machine. The normal OpenSSL curl build did, which made every HTTPS
-        # map and skin request fail after the CA bundle was left out.
+        # request fail after the CA bundle was left out. Checked against
+        # github.com, which CI can always reach.
         network_smoke="$RUNNER_TEMP/frametee-network-smoke"
         mkdir -p "$network_smoke"
         cp /ucrt64/bin/curl.exe "$network_smoke/"
@@ -354,19 +359,33 @@ jobs:
           exit 1
         fi
         "$network_smoke/curl.exe" --fail --silent --show-error \
-          --output "$RUNNER_TEMP/frametee-maps.json" \
-          https://raw.githubusercontent.com/Teero888/tw-thumbs/refs/heads/master/maps.json
-        require_file "$RUNNER_TEMP/frametee-maps.json"
+          --output "$RUNNER_TEMP/frametee-https-check.html" https://github.com/
+        # The Bike Race module's default UCL server (its featured list), asked the
+        # way the module asks. Only a warning: the server refuses some cloud
+        # machines (GitHub's runners got 403), which says nothing about the build.
+        # (no --compressed: the bundled curl is built without zlib, and the server
+        # sends plain JSON)
+        if "$network_smoke/curl.exe" --fail --silent --show-error \
+             --user-agent "frametee-bikerace/1.0" \
+             --output "$RUNNER_TEMP/frametee-ucl-featured.json" \
+             https://e.breaddevv.com/bikerace-level-editor-xk0g1ip0vecy87dk2osaic2zn/featured/today &&
+           grep -q '"levels"' "$RUNNER_TEMP/frametee-ucl-featured.json"; then
+          echo "UCL server reachable"
+        else
+          echo "::warning::The UCL server could not be reached from this runner (HTTPS itself works)"
+        fi
 
         (
           cd artifact/frametee-windows
-          require_file data/games/ddnet/shaders/map.frag.spv
-          require_file data/games/ddnet/skins/default.png
-          require_file data/games/ddnet/textures/emoticons.png
+          require_file games/bikerace.dll
+          require_file data/games/bikerace/README.txt
+          require_file data/games/bikerace/shaders/track.vert.spv
+          require_file data/games/bikerace/shaders/track.frag.spv
+          # Bike Race tracks and thumbnail come from the user's own APK: never in a release.
+          test ! -e data/games/bikerace/tracks
+          test ! -e data/games/bikerace/thumbnail.png
           require_file data/fonts/DejaVuSans.ttf
           require_file data/fonts/DejaVuSans-LICENSE.txt
-          require_file data/games/tmuf/thumbnail.png
-          require_file data/games/tmuf/README.txt
           require_file vulkan-1.dll
           # MP4 export: FFmpeg's DLLs come along with the rest of the closure.
           if ! compgen -G "avcodec-*.dll" > /dev/null || ! compgen -G "avformat-*.dll" > /dev/null; then
@@ -376,9 +395,7 @@ jobs:
           # See the Linux job: one directory per plugin, named after it.
           require_file plugins/example_c/example_c.dll
           require_file plugins/example_cpp/example_cpp.dll
-          require_file plugins/physics_profiler/physics_profiler.dll
           require_file plugins/random_input_filler/random_input_filler.dll
-          require_file plugins/physics_profiler/plugin.toml
           require_file plugins/random_input_filler/plugin.toml
           test -z "$(find plugins -type f ! -iname '*.dll' ! -iname '*.toml' -print -quit)"
           test ! -d data/textures
@@ -389,8 +406,7 @@ jobs:
           # find them beside the executable.
           PATH="$(cygpath -u "$SYSTEMROOT")/System32:$(cygpath -u "$SYSTEMROOT")" \
             ./frametee.exe --list-games | tee "$RUNNER_TEMP/frametee-game-modules.txt"
-          grep -Eq '^  ddnet[[:space:]]' "$RUNNER_TEMP/frametee-game-modules.txt"
-          grep -Eq '^  tmuf[[:space:]]' "$RUNNER_TEMP/frametee-game-modules.txt"
+          grep -Eq '^  bikerace[[:space:]]' "$RUNNER_TEMP/frametee-game-modules.txt"
           find . -type f -print | sort
         )
 

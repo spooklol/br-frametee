@@ -57,7 +57,7 @@ extern "C" {
  * ------------------------------------------------------------------------- */
 
 /* Bumped on any breaking change to the structures or calls below. */
-#define FT_GAME_ABI_VERSION 37u
+#define FT_GAME_ABI_VERSION 38u
 
 /* Reserved for describing revisions of one ABI in diagnostics. */
 #define FT_GAME_ABI_REVISION 0u
@@ -219,6 +219,11 @@ enum ft_game_caps {
    * that already happened, such as a DDNet demo, which the timeline replays as
    * playback snippets instead of simulating from inputs. */
   FT_CAP_RECORDINGS = 1u << 10,
+  /* The editor offers savestates on the timeline: Savestate remembers the
+   * selected track's tick, and Load Savestate jumps back to it and clears that
+   * track's inputs after it, also while recording, which then goes on from
+   * there. Suits a game played as a run that is retried from a point. (ABI 38.) */
+  FT_CAP_SAVESTATES = 1u << 11,
 };
 
 /* How the viewport may be pointed at the world. A racing game might offer
@@ -385,6 +390,13 @@ enum ft_input_field_flags {
    * their source, and tools that make up inputs leave it alone, unless the
    * user asks for it. */
   FT_INPUT_FLAG_PLAYER_STATE = 1u << 8,
+  /* While recording, horizontal mouse movement turns this FLOAT field: moving
+   * left adds to it and moving right takes away, within its min/max, scaled by
+   * the user's setting. It adds to whatever the field holds, so keys that nudge
+   * the field still work. The editor captures the mouse for it while recording
+   * (the user can switch this off). Editor metadata only, like EDITOR_HIDDEN:
+   * it does not alter project compatibility. (ABI 38.) */
+  FT_INPUT_FLAG_RECORDING_MOUSE_X = 1u << 9,
 };
 
 typedef struct ft_input_field {
@@ -1535,6 +1547,23 @@ typedef struct ft_engine_api {
    * frame, as request_level; false when there is no project or `game_id` is
    * none of those games. */
   bool (*switch_backend)(const char *game_id);
+  /* Files dropped onto the editor's window this frame, as paths valid until
+   * the next frame: a start screen that takes a game's files can accept them
+   * by drag and drop. Zero when nothing was dropped (or there is no window).
+   * (ABI 38.) */
+  uint32_t (*dropped_files)(const char *const **out_paths);
+  /* Sets one integer starting property (one the game flagged FT_PROP_STARTING) of a track, as the
+   * starting state editor's Apply would: the track's override is switched on, the value stored and
+   * written into its starting world, and the change is one undo step. False when the track or the
+   * room for overrides is missing. Main thread. (ABI 38.) */
+  bool (*set_starting_int)(int32_t player, const char *prop_id, int64_t value);
+  /* While recording with a field the mouse turns (FT_INPUT_FLAG_RECORDING_MOUSE_X): where the mouse
+   * has put it, in the field's units but without its limits, so a mouse moved past a limit shows
+   * how far past. False when the mouse turns nothing right now. Main thread. (ABI 38.) */
+  bool (*recording_mouse_axis)(float *out_value);
+  /* The savestate (FT_CAP_SAVESTATES): the world it is in (ft_render_frame.world_index) and its local
+   * tick there (ft_render_frame.tick). False when there is none. Main thread. (ABI 38.) */
+  bool (*savestate)(int32_t *out_world_index, int32_t *out_tick);
 } ft_engine_api;
 
 /* The layer a 3D triangle names when it carries no texture. */
@@ -1957,6 +1986,10 @@ typedef struct ft_game_module {
    * start of that step: how many there are. Only the first `capacity` are
    * written; a larger count asks again with room for them all. Main thread. */
   uint32_t (*audio_ambient)(ft_game *game, int32_t world_index, int64_t key, ft_audio_sound *out, uint32_t capacity);
+  /* The file name (without extension) a project's Save As dialog starts with, for the project as it
+   * is now: say the level and how the run on it went, so saved projects sort themselves. Main thread.
+   * NULL or false keeps the engine's default (the level's name). (ABI 38.) */
+  bool (*project_file_name)(ft_game *game, char *out, size_t out_size);
 } ft_game_module;
 
 /* The one symbol a module must export.

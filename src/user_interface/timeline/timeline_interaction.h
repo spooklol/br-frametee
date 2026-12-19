@@ -21,6 +21,15 @@ void interaction_select_track(timeline_state_t *ts, int track_index);
 void interaction_toggle_recording(timeline_state_t *ts);
 void interaction_cancel_recording(timeline_state_t *ts);
 void interaction_trim_recording_snippet(timeline_state_t *ts, bool only_controlled);
+
+// Savestates, for games with FT_CAP_SAVESTATES. Saving remembers the selected track's playhead;
+// loading jumps back there and clears that track's inputs after it (undoable), and while recording
+// keeps recording from there.
+bool interaction_savestates_available(const timeline_state_t *ts);
+bool interaction_has_savestate(const timeline_state_t *ts);
+int interaction_savestate_global_tick(const timeline_state_t *ts); // -1 without one
+void interaction_save_state(timeline_state_t *ts);
+void interaction_load_state(timeline_state_t *ts);
 void interaction_switch_recording_target(timeline_state_t *ts, int new_track_index);
 void interaction_apply_linked_inputs(ui_handler_t *ui);
 // While recording, every linked tee but the controlled one lets go of the keys it holds and holds

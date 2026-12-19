@@ -1,5 +1,6 @@
 #include "graphics_backend.h"
 #include <user_interface/render/render_window.h>
+#include <user_interface/camera/camera_rig.h>
 #include "renderer.h"
 #include <engine/engine_api.h>
 #include <logger/logger.h>
@@ -132,6 +133,11 @@ static void flush_imgui_mouse_pos(void) {
 
 // Mouse motion into the aim being recorded: scaled by the sensitivity, kept within reach.
 static void add_recording_aim(gfx_handler_t *handler, double diff_x, double diff_y) {
+  // Horizontal motion for a field the mouse turns (Bike Race's tilt), applied once a frame by
+  // interaction_update_recording_input.
+  if (handler->user_interface.timeline.recording && handler->user_interface.mouse_axis_enabled &&
+      engine_input_mouse_x_field() >= 0 && !interaction_cursor_held_by_take(&handler->user_interface.timeline))
+    handler->user_interface.mouse_axis_pending += diff_x;
   if (!handler->user_interface.timeline.recording || engine_input_cursor_field() < 0) return;
   // Over a take the aim is the take's: moving the mouse there would show for a frame and snap back.
   if (interaction_cursor_held_by_take(&handler->user_interface.timeline)) return;
@@ -176,6 +182,33 @@ static void scroll_callback(GLFWwindow *window, double xoffset, double yoffset) 
   input_accumulate_scroll(xoffset, yoffset);
   flush_imgui_mouse_pos();
   ImGui_ImplGlfw_ScrollCallback((void *)window, xoffset, yoffset);
+}
+
+// Files dropped onto the window: kept for the frame whose event poll delivered them, so whatever
+// draws that frame (a game's start screen, say) can take them.
+enum { MAX_DROPPED_FILES = 32 };
+static char *s_dropped[MAX_DROPPED_FILES];
+static uint32_t s_dropped_count;
+
+static void clear_dropped_files(void) {
+  for (uint32_t i = 0; i < s_dropped_count; ++i) free(s_dropped[i]);
+  s_dropped_count = 0;
+}
+
+static void drop_callback(GLFWwindow *window, int count, const char **paths) {
+  (void)window;
+  for (int i = 0; i < count && s_dropped_count < MAX_DROPPED_FILES; ++i) {
+    const size_t n = strlen(paths[i]);
+    char *copy = malloc(n + 1);
+    if (!copy) break;
+    memcpy(copy, paths[i], n + 1);
+    s_dropped[s_dropped_count++] = copy;
+  }
+}
+
+uint32_t gfx_dropped_files(const char *const **out_paths) {
+  if (out_paths) *out_paths = (const char *const *)s_dropped;
+  return s_dropped_count;
 }
 
 static void key_callback(GLFWwindow *window, int key, int scancode, int action, int mods) {
@@ -234,6 +267,8 @@ static void clear_glfw_callbacks(GLFWwindow *window) {
   glfwSetWindowSizeCallback(window, NULL);
   glfwSetFramebufferSizeCallback(window, NULL);
   glfwSetWindowIconifyCallback(window, NULL);
+  glfwSetDropCallback(window, NULL);
+  clear_dropped_files();
 }
 
 static bool imgui_queue_needs_trickling(void) {
@@ -502,6 +537,7 @@ int gfx_begin_frame(gfx_handler_t *handler) {
     glfwSetWindowShouldClose(handler->window, GLFW_FALSE);
   }
 
+  clear_dropped_files(); // last frame's drops: the poll below delivers this frame's
   glfwPollEvents();
 
   if (window_state_get_attrib(handler->window, GLFW_ICONIFIED) != 0) {
@@ -901,6 +937,35 @@ void gfx_cleanup(gfx_handler_t *handler) {
   }
 }
 
+// A 2D game with a directed camera (such as a follow camera) frames the opening
+// view the way the game itself starts a level, whatever mode the user is in. No
+// world exists yet, so the game frames it from the level alone; a game that
+// cannot leaves the view where it was.
+static void frame_opening_view(gfx_handler_t *handler) {
+  game_host_t *host = &handler->game_host;
+  if (game_is_3d(host) || handler->world_width <= 0.f || handler->world_height <= 0.f) return;
+  for (unsigned i = 0; i < game_camera_mode_count(host); ++i) {
+    const ft_camera_mode *mode = game_camera_mode(host, i);
+    if (!mode || !(mode->flags & FT_CAMERA_MODE_DIRECTED)) continue;
+    ft_camera_frame frame = {0};
+    frame.struct_size = sizeof(frame);
+    frame.mode = i;
+    frame.player = -1;
+    ft_camera view;
+    engine_api_camera_get(&view);
+    const float zoom_before = view.zoom;
+    if (!gh_camera_update(host, &frame, &view)) return;
+    camera_t *camera = &handler->renderer.camera;
+    camera->pos[0] = view.position.x / handler->world_width;
+    camera->pos[1] = view.position.y / handler->world_height;
+    if (view.zoom > 0.f && view.zoom != zoom_before) {
+      camera->zoom_wanted = fminf(fmaxf(view.zoom, camera_rig_min_zoom(handler)), camera_rig_max_zoom(handler));
+      camera->zoom = camera->zoom_wanted;
+    }
+    return;
+  }
+}
+
 // Publishes a freshly loaded level to the parts of the engine that need to know
 // how big it is, then lets the timeline rebuild its worlds on top of it.
 static void on_level_loaded(gfx_handler_t *handler) {
@@ -927,6 +992,7 @@ static void on_level_loaded(gfx_handler_t *handler) {
       if (near_z > 0.f) handler->renderer.camera3.near_z = near_z;
     }
     snprintf(handler->user_interface.loaded_level_name, sizeof(handler->user_interface.loaded_level_name), "%s", info.name ? info.name : "level");
+    frame_opening_view(handler);
   } else {
     engine_api_set_world_extent(handler, 1.f, 1.f);
   }
@@ -1558,6 +1624,7 @@ static int init_imgui(gfx_handler_t *handler) {
   glfwSetKeyCallback(handler->window, key_callback);
   glfwSetCharCallback(handler->window, char_callback);
   glfwSetWindowFocusCallback(handler->window, window_focus_callback);
+  glfwSetDropCallback(handler->window, drop_callback);
   ImGui_ImplVulkan_InitInfo init_info = {.Instance = handler->g_instance,
                                          .PhysicalDevice = handler->g_physical_device,
                                          .Device = handler->g_device,

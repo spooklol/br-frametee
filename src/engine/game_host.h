@@ -169,6 +169,8 @@ bool gh_audio_spatialize(game_host_t *host, int world_index, const ft_audio_soun
 uint32_t gh_audio_ambient(game_host_t *host, int world_index, int64_t key, ft_audio_sound *out, uint32_t capacity);
 // The sound an authored timeline event makes; false when none.
 bool gh_event_audio(game_host_t *host, const ft_timeline_event *event, ft_audio_sound *out);
+// The file name (no extension) the game suggests for saving the project; false keeps the default.
+bool gh_project_file_name(game_host_t *host, char *out, size_t out_size);
 int gh_world_player_count(game_host_t *host, const ft_world *world);
 bool gh_world_player_view(game_host_t *host, const ft_world *world, int player, ft_player_view *out);
 int gh_world_add_player(game_host_t *host, ft_world *world, int at_index, const ft_player_setup *setup);

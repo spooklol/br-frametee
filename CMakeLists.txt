@@ -535,9 +535,18 @@ add_custom_command(
     COMMENT "Creating games directory in build folder"
 )
 
+# Which of the bundled modules to build, by directory name (e.g. "bikerace;ddnet"); empty builds
+# them all. The others stay in games/ untouched, they are just not built, so the editor cannot
+# find them.
+set(FRAMETEE_GAMES "" CACHE STRING "Bundled game modules to build (semicolon list of games/ directory names); empty builds all")
+
 if(BUILD_GAMES)
     file(GLOB GAME_ENTRIES "${CMAKE_SOURCE_DIR}/games/*")
     foreach(GAME_DIR ${GAME_ENTRIES})
+        get_filename_component(GAME_DIR_NAME "${GAME_DIR}" NAME)
+        if(FRAMETEE_GAMES AND NOT GAME_DIR_NAME IN_LIST FRAMETEE_GAMES)
+            continue()
+        endif()
         if(IS_DIRECTORY "${GAME_DIR}" AND EXISTS "${GAME_DIR}/CMakeLists.txt")
             add_subdirectory("${GAME_DIR}")
             get_property(GAME_TARGETS DIRECTORY "${GAME_DIR}" PROPERTY BUILDSYSTEM_TARGETS)
@@ -848,6 +857,28 @@ if(TARGET tmuf_game)
         "${CMAKE_SOURCE_DIR}/data/games/tmuf/thumbnail.png"
         DESTINATION "data/games/tmuf"
         COMPONENT Runtime
+    )
+endif()
+
+if(TARGET bikerace_game)
+    install(TARGETS bikerace_game
+        RUNTIME DESTINATION "games" COMPONENT Runtime
+        LIBRARY DESTINATION "games" COMPONENT Runtime
+    )
+    # Tracks and the thumbnail are imported from the user's own APK, so a release never carries
+    # them, even from a checkout that has them locally: only the instructions.
+    install(FILES
+        "${CMAKE_SOURCE_DIR}/data/games/bikerace/README.txt"
+        DESTINATION "data/games/bikerace"
+        COMPONENT Runtime
+    )
+    # The track shaders are FrameTee's own, so they ship with the module: only the SPIR-V
+    # compiled into the build tree, as the GLSL source is not needed at runtime.
+    install(DIRECTORY "${CMAKE_BINARY_DIR}/data/games/bikerace/shaders"
+        DESTINATION "data/games/bikerace"
+        COMPONENT Runtime
+        FILES_MATCHING
+        PATTERN "*.spv"
     )
 endif()
 

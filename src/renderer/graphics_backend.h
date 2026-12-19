@@ -50,6 +50,8 @@ void on_level_load_path(gfx_handler_t *handler, const char *level_path);
 bool gfx_activate_game(gfx_handler_t *handler, int game_index);
 int init_gfx_handler(gfx_handler_t *handler);
 int gfx_begin_frame(gfx_handler_t *handler);
+// Files dropped onto the window during this frame's event poll (paths valid until the next frame).
+uint32_t gfx_dropped_files(const char *const **out_paths);
 bool gfx_end_frame(gfx_handler_t *handler);
 void gfx_cleanup(gfx_handler_t *handler);
 void gfx_toggle_fullscreen(gfx_handler_t *handler);

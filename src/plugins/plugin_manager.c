@@ -525,6 +525,7 @@ void plugin_manager_unload_plugin(plugin_manager_t *manager, int index) {
   }
   // A save dialog the plugin may have open would answer into unmapped code.
   api_forget_file_dialog();
+  api_release_viewport_keys(p->handle);
   if (p->handle) {
     fs_free_library(p->handle);
     p->handle = NULL;

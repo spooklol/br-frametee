@@ -462,6 +462,13 @@ void config_load(ui_handler_t *ui) {
     } else if (dist.type == TOML_INT64) {
       ui->mouse_max_distance = (float)dist.u.int64;
     }
+
+    toml_datum_t axis_on = toml_get(mouse_settings, "axis_enabled");
+    if (axis_on.type == TOML_BOOLEAN) ui->mouse_axis_enabled = axis_on.u.boolean;
+    toml_datum_t axis_sens = toml_get(mouse_settings, "axis_sensitivity");
+    if (axis_sens.type == TOML_FP64) ui->mouse_axis_sens = (float)axis_sens.u.fp64;
+    else if (axis_sens.type == TOML_INT64) ui->mouse_axis_sens = (float)axis_sens.u.int64;
+    if (!(ui->mouse_axis_sens > 0.f)) ui->mouse_axis_sens = 1.4285f;
   }
 
   toml_datum_t audio_settings = toml_get(res.toptab, "audio");
@@ -756,6 +763,8 @@ void config_save(ui_handler_t *ui) {
   fprintf(fp, "\n[mouse]\n");
   fprintf(fp, "sensitivity = %.2f\n", ui->mouse_sens);
   fprintf(fp, "max_distance = %.2f\n", ui->mouse_max_distance);
+  fprintf(fp, "axis_enabled = %s\n", ui->mouse_axis_enabled ? "true" : "false");
+  fprintf(fp, "axis_sensitivity = %.2f\n", ui->mouse_axis_sens);
 
   fprintf(fp, "\n[timeline]\n");
   fprintf(fp, "follow_playhead = %s\n", ui->follow_playhead ? "true" : "false");

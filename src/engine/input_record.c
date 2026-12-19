@@ -5,21 +5,22 @@
 // One active game at a time, so the resolved index lives here rather than being
 // threaded through every recording call site.
 static int g_cursor_field = -1;
+static int g_mouse_x_field = -1;
 
 void engine_input_bind(game_host_t *host) {
   g_cursor_field = -1;
+  g_mouse_x_field = -1;
   const ft_input_schema *schema = game_input_schema(host);
   if (schema) {
     for (uint32_t i = 0; i < schema->field_count; ++i) {
-      if (schema->fields[i].flags & FT_INPUT_FLAG_RECORDING_CURSOR) {
-        g_cursor_field = (int)i;
-        break;
-      }
+      if (g_cursor_field < 0 && (schema->fields[i].flags & FT_INPUT_FLAG_RECORDING_CURSOR)) g_cursor_field = (int)i;
+      if (g_mouse_x_field < 0 && (schema->fields[i].flags & FT_INPUT_FLAG_RECORDING_MOUSE_X)) g_mouse_x_field = (int)i;
     }
   }
 }
 
 int engine_input_cursor_field(void) { return g_cursor_field; }
+int engine_input_mouse_x_field(void) { return g_mouse_x_field; }
 
 bool engine_input_record_fits(const game_host_t *host) {
   const unsigned size = game_input_size(host);

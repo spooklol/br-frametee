@@ -24,6 +24,9 @@ plugins/u*
 games/*/target/
 data/games/tmuf/Packs
 data/games/tmuf/GameData
+# Bike Race tracks and thumbnail are imported from each user's own APK (data/games/bikerace/README.txt)
+data/games/bikerace/tracks
+data/games/bikerace/thumbnail.png
 
 # Untracked project checkouts
 *.auto

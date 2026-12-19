@@ -73,6 +73,17 @@ struct ui_handler_t {
 
   float mouse_sens;
   float mouse_max_distance;
+  // A game field turned by horizontal mouse movement while recording (FT_INPUT_FLAG_RECORDING_MOUSE_X):
+  // whether it is on, how much 100 pixels turn it, and the movement not applied yet.
+  bool mouse_axis_enabled;
+  float mouse_axis_sens;
+  double mouse_axis_pending;
+  // Where the mouse has put the field, without the field's limits: moving past a limit keeps
+  // counting, so coming back only moves the field again once the mouse is back at the limit.
+  // Resynced to the field when recording starts or a key changes the field.
+  double mouse_axis_value;
+  float mouse_axis_written;
+  bool mouse_axis_synced;
   float lod_bias;
   float bg_color[3];
 

@@ -40,6 +40,9 @@ typedef union input_record_t {
 // whenever the game changes; no field identifier is special to the engine.
 void engine_input_bind(game_host_t *host);
 int engine_input_cursor_field(void);
+// The FLOAT field horizontal mouse movement turns while recording (FT_INPUT_FLAG_RECORDING_MOUSE_X),
+// or -1.
+int engine_input_mouse_x_field(void);
 
 // Field access. `field` is a schema index; passing -1 is a no-op returning 0,
 // so callers can use an unresolved well-known field without branching.

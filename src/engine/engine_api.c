@@ -27,6 +27,7 @@
 #include <user_interface/undo_redo.h>
 #include <user_interface/timeline/timeline_commands.h>
 #include <user_interface/input_effects.h>
+#include <user_interface/timeline/timeline_interaction.h>
 #include <user_interface/timeline/timeline_model.h>
 #include <user_interface/timeline/timeline_recordings.h>
 #include <user_interface/timeline_events.h>
@@ -667,6 +668,57 @@ static bool api_switch_backend(const char *game_id) {
   return index >= 0 && ui_request_switch_backend(&g_engine->user_interface, index);
 }
 
+// One integer starting property of a track, set as the starting state editor's Apply sets it.
+static bool api_set_starting_int(int32_t player, const char *prop_id, int64_t value) {
+  if (!g_engine || !prop_id || !prop_id[0]) return false;
+  ui_handler_t *ui = &g_engine->user_interface;
+  timeline_state_t *ts = &ui->timeline;
+  if (player < 0 || player >= ts->player_track_count) return false;
+  starting_config_t *config = &ts->player_tracks[player].starting_config;
+  starting_config_t before = *config;
+  model_rebind_starting_strings(&before);
+  int i = 0;
+  while (i < config->override_count && strcmp(config->overrides[i].prop_id, prop_id) != 0) ++i;
+  if (i == config->override_count) {
+    if (i >= MAX_STARTING_OVERRIDES) return false;
+    memset(&config->overrides[i], 0, sizeof(config->overrides[i]));
+    snprintf(config->overrides[i].prop_id, sizeof(config->overrides[i].prop_id), "%s", prop_id);
+    config->override_count++;
+  }
+  config->overrides[i].value.kind = FT_VALUE_INT;
+  config->overrides[i].value.as.i = value;
+  config->enabled = true;
+  model_apply_starting_config(ts, player);
+  undo_command_t *change = commands_create_starting_config_change(ui, player, &before, "Edit Starting State");
+  if (change) undo_manager_register_command(&ui->undo_manager, change);
+  ui_mark_unsaved(ui);
+  return true;
+}
+
+static bool api_recording_mouse_axis(float *out_value) {
+  if (!g_engine) return false;
+  const ui_handler_t *ui = &g_engine->user_interface;
+  if (!ui->timeline.recording || !ui->mouse_axis_enabled || engine_input_mouse_x_field() < 0 || !ui->mouse_axis_synced)
+    return false;
+  if (out_value) *out_value = (float)ui->mouse_axis_value;
+  return true;
+}
+
+static bool api_savestate(int32_t *out_world_index, int32_t *out_tick) {
+  if (!g_engine) return false;
+  const timeline_state_t *ts = &g_engine->user_interface.timeline;
+  if (!interaction_has_savestate(ts)) return false;
+  if (out_world_index) *out_world_index = ts->savestate_group;
+  if (out_tick) *out_tick = ts->savestate_tick;
+  return true;
+}
+
+static uint32_t api_dropped_files(const char *const **out_paths) {
+  if (out_paths) *out_paths = NULL;
+  if (!have_graphics()) return 0;
+  return gfx_dropped_files(out_paths);
+}
+
 static uint64_t api_imgui_texture_id(ft_texture *texture) {
   if (!have_graphics() || !texture) return 0;
   texture_t *tex = AS_TEXTURE(texture);
@@ -1039,6 +1091,7 @@ const ft_engine_api *engine_api_init(gfx_handler_t *handler) {
       .draw_mesh_range_clipped = api_draw_mesh_range_clipped,
       .request_level_with = api_request_level_with,
       .switch_backend = api_switch_backend,
+      .dropped_files = api_dropped_files,
       .camera_get = api_camera_get,
       .camera_set = api_camera_set,
       .screen_to_world = api_screen_to_world,
@@ -1091,6 +1144,9 @@ const ft_engine_api *engine_api_init(gfx_handler_t *handler) {
       .snippet_set_inputs = api_snippet_set_inputs,
       .open_path = fs_open_in_file_manager,
       .settings_changed = api_settings_changed,
+      .set_starting_int = api_set_starting_int,
+      .recording_mouse_axis = api_recording_mouse_axis,
+      .savestate = api_savestate,
   };
   return &api;
 }

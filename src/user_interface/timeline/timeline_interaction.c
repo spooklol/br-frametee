@@ -1045,6 +1045,8 @@ void interaction_toggle_recording(timeline_state_t *ts) {
   if (ts->recording) {
     ts->recording_snippets.count = 0;
     ts->recording_start_tick = ts->current_tick;
+    ts->ui->mouse_axis_pending = 0.0; // (movement from before the take turns nothing)
+    ts->ui->mouse_axis_synced = false; // (the mouse starts from the field as the take finds it)
     bool any_recording_started = false;
 
     for (int i = 0; i < ts->player_track_count; ++i) {
@@ -1185,6 +1187,109 @@ void interaction_trim_recording_snippet(timeline_state_t *ts, bool only_controll
   }
 }
 
+// ---- Savestates (games with FT_CAP_SAVESTATES) ----
+
+bool interaction_savestates_available(const timeline_state_t *ts) {
+  return ts && ts->ui && ts->ui->gfx_handler && game_has_cap(&ts->ui->gfx_handler->game_host, FT_CAP_SAVESTATES);
+}
+
+bool interaction_has_savestate(const timeline_state_t *ts) {
+  if (!ts || !ts->savestate_valid) return false;
+  if (ts->savestate_group < 0 || ts->savestate_group >= ts->group_count) return false;
+  if (ts->savestate_track < 0 || ts->savestate_track >= ts->player_track_count) return false;
+  return ts->player_tracks[ts->savestate_track].group_index == ts->savestate_group;
+}
+
+int interaction_savestate_global_tick(const timeline_state_t *ts) {
+  if (!interaction_has_savestate(ts)) return -1;
+  return ts->savestate_tick + ts->groups[ts->savestate_group]->start_offset;
+}
+
+// Remembers where the selected track's playhead is. Nothing on the timeline changes.
+void interaction_save_state(timeline_state_t *ts) {
+  if (!interaction_savestates_available(ts)) return;
+  const int track = ts->selected_player_track_index;
+  if (track < 0 || track >= ts->player_track_count) return;
+  const int group = model_track_group_index(ts, track);
+  if (group < 0 || group >= ts->group_count) return;
+  ts->savestate_valid = true;
+  ts->savestate_group = group;
+  ts->savestate_track = track;
+  ts->savestate_tick = model_group_playhead_tick(ts, group);
+  // The mouse: where it is while it turns the field, else the field's value at the savestate (the
+  // input that led there).
+  ts->savestate_mouse = 0.0;
+  const int mouse_field = engine_input_mouse_x_field();
+  ui_handler_t *ui = ts->ui;
+  if (mouse_field >= 0) {
+    if (ts->recording && ui->mouse_axis_enabled && ui->mouse_axis_synced) {
+      ts->savestate_mouse = ui->mouse_axis_value;
+    } else {
+      const input_record_t in = model_get_input_at_tick(ts, track, ts->savestate_tick > 0 ? ts->savestate_tick - 1 : 0);
+      ts->savestate_mouse = engine_input_get_float(&ui->gfx_handler->game_host, &in, mouse_field);
+    }
+  }
+}
+
+// Removes a track's inputs from `tick` on (the group's ticks): snippets that start there or later
+// go, and one that runs across it now ends there. True when anything changed.
+static bool cut_track_from(timeline_state_t *ts, int track_index, int tick) {
+  player_track_t *track = &ts->player_tracks[track_index];
+  bool changed = false;
+  for (int i = track->snippet_count - 1; i >= 0; --i) {
+    input_snippet_t *snippet = &track->snippets[i];
+    if (snippet->start_tick >= tick) {
+      const int id = snippet->id;
+      interaction_remove_snippet_from_selection(ts, id);
+      if (ts->active_snippet_id == id) ts->active_snippet_id = -1;
+      changed |= model_remove_snippet_from_track(ts, track, id);
+    } else if (snippet->end_tick > tick) {
+      if (model_trim_snippet(ts, snippet, snippet->start_tick, tick)) {
+        model_snippet_flatten(snippet); // (gone, not kept hidden past the new end)
+        changed = true;
+      }
+    }
+  }
+  if (changed) model_recalc_group_physics(ts, track->group_index, tick);
+  return changed;
+}
+
+// Jumps back to the savestate. While recording it also clears the track after it, so the timeline
+// ahead is empty, and recording goes straight on from there with the mouse where it is; outside
+// recording it only moves the playhead. Not an undo step: a savestate is a retry, not an edit (the
+// take recorded since is one, when recording stops).
+void interaction_load_state(timeline_state_t *ts) {
+  if (!interaction_savestates_available(ts) || !interaction_has_savestate(ts)) return;
+  ui_handler_t *ui = ts->ui;
+  const int group = ts->savestate_group, track = ts->savestate_track, tick = ts->savestate_tick;
+  const int global_tick = tick + ts->groups[group]->start_offset;
+  if (!ts->recording) {
+    interaction_select_track(ts, track);
+    model_move_playhead(ts, global_tick);
+    ts->last_update_time = igGetTime();
+    return;
+  }
+  // (recording stays on its own track)
+  if (group != ts->active_group_index || track != ts->selected_player_track_index) return;
+
+  model_move_playhead(ts, global_tick);
+  cut_track_from(ts, track, tick);
+  interaction_trim_recording_snippet(ts, false);
+  ts->last_update_time = igGetTime();
+
+  // The mouse goes back to where it was on the bar when the savestate was made, and the field
+  // follows it from the next frame. (written is the value the restarted take found, so that value
+  // is not taken for a key that would start the mouse over.)
+  const int mouse_field = engine_input_mouse_x_field();
+  if (mouse_field >= 0 && ui->mouse_axis_enabled) {
+    ui->mouse_axis_value = ts->savestate_mouse;
+    ui->mouse_axis_synced = true;
+    ui->mouse_axis_pending = 0.0;
+    ui->mouse_axis_written =
+        engine_input_get_float(&ui->gfx_handler->game_host, &ts->player_tracks[track].current_input, mouse_field);
+  }
+}
+
 // The keys a tee lets go of when control moves away from it, the way DDNet's
 // cl_dummy_resetonswitch lets go: every field a held control drives and every
 // one-shot. The aim and choices such as the weapon stay.
@@ -1289,7 +1394,11 @@ void interaction_update_recording_input(ui_handler_t *ui) {
   // recording session. Without such a field the editor stays interactive, so
   // game controls belong to the viewport only: clicking another panel releases
   // the car instead of typing or editing there while still driving it.
-  const bool accept_game_controls = engine_input_cursor_field() >= 0 || ui->viewport_focused;
+  // A game without a cursor (Bike Race, TrackMania) would otherwise lose its keys as soon as a panel
+  // like the timeline takes focus mid-take. While recording, keep reading them unless the user is
+  // typing into a text field.
+  const bool mouse_captured = engine_input_cursor_field() >= 0 || (engine_input_mouse_x_field() >= 0 && ui->mouse_axis_enabled);
+  const bool accept_game_controls = mouse_captured || ui->viewport_focused || !igGetIO_Nil()->WantTextInput;
 
   // Preserve one-shot edges while the rest of the input is rebuilt from the
   // current physical controls. They are consumed by model_advance_tick, not by
@@ -1318,12 +1427,20 @@ void interaction_update_recording_input(ui_handler_t *ui) {
 
   engine_input_merge_pending_triggers(host, &pending_input, &rebuilt);
 
+  // This runs more than once per frame (ui_update and the playback handler), and a key's press
+  // edge lasts the whole frame. Held controls rewrite the same value each time, but a pressed
+  // control that adds (a nudge) must apply once per press, not once per call.
+  static int pressed_frame = -1;
+  const int frame = igGetFrameCount();
+  const bool pressed_this_call = pressed_frame != frame;
+  pressed_frame = frame;
+
   for (uint32_t i = 0; i < control_count; ++i) {
     const ft_input_control *control = &schema->controls[i];
     if (control->field >= schema->field_count) continue;
     const action_t action = keybinds_game_action(i);
     const bool active = accept_game_controls &&
-                        ((control->flags & FT_CONTROL_PRESSED) ? keybinds_is_action_pressed(kb, action, false)
+                        ((control->flags & FT_CONTROL_PRESSED) ? pressed_this_call && keybinds_is_action_pressed(kb, action, false)
                                                                : keybinds_is_action_down(kb, action));
     if (!active) continue;
     const ft_input_field *field = &schema->fields[control->field];
@@ -1336,6 +1453,31 @@ void interaction_update_recording_input(ui_handler_t *ui) {
       if (control->flags & FT_CONTROL_ADD) value += engine_input_get(host, &rebuilt, (int)control->field);
       engine_input_set(host, &rebuilt, (int)control->field, value);
     }
+  }
+  // A field the mouse turns: left adds and right takes away. The mouse's own position is kept
+  // without the field's limits (mouse_axis_value), so a mouse moved past a limit has to come back
+  // to it before the field moves again. A key that changes the field (a nudge) moves that position
+  // to the field's new value.
+  const int mouse_field = engine_input_mouse_x_field();
+  if (mouse_field >= 0 && (uint32_t)mouse_field < schema->field_count) {
+    if (!ui->mouse_axis_enabled || interaction_cursor_held_by_take(ts)) {
+      ui->mouse_axis_synced = false; // (picked up again from the field afterwards)
+    } else {
+      const ft_input_field *field = &schema->fields[mouse_field];
+      const float current = engine_input_get_float(host, &rebuilt, mouse_field);
+      if (!ui->mouse_axis_synced || current != ui->mouse_axis_written) {
+        ui->mouse_axis_value = current;
+        ui->mouse_axis_synced = true;
+      }
+      ui->mouse_axis_value -= ui->mouse_axis_pending * ui->mouse_axis_sens / 100.0;
+      // (to 0.001 of the field's unit, so recorded values stay readable: 17.143, not 17.142857)
+      float value = (float)(round(ui->mouse_axis_value * 1000.0) / 1000.0);
+      if (field->max_float > field->min_float) value = fminf(field->max_float, fmaxf(field->min_float, value));
+      if (value != current) engine_input_set_float(host, &rebuilt, mouse_field, value);
+      // (as the game stored it, so a game that rounds or limits it is not taken for a key)
+      ui->mouse_axis_written = engine_input_get_float(host, &rebuilt, mouse_field);
+    }
+    ui->mouse_axis_pending = 0.0;
   }
   engine_input_copy_fields(host, &rebuilt, input, all_fields(schema));
   write_recording_cursor(ui, input);

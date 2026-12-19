@@ -369,6 +369,18 @@ void renderer_draw_header(timeline_state_t *ts, ImDrawList *draw_list, ImRect he
     }
   }
 
+  // The savestate: a bar down the ruler with a flag at its top.
+  const int savestate_tick = interaction_savestate_global_tick(ts);
+  if (savestate_tick >= start_tick && savestate_tick <= end_tick) {
+    const float x = renderer_tick_to_screen_x(ts, savestate_tick, header_bb.Min.x);
+    const ImU32 col = igColorConvertFloat4ToU32((ImVec4){0.35f, 0.85f, 0.45f, 1.0f});
+    ImDrawList_AddLine(draw_list, (ImVec2){x, header_bb.Min.y}, (ImVec2){x, header_bb.Max.y}, col, 2.0f * dpi_scale);
+    ImDrawList_AddTriangleFilled(draw_list, (ImVec2){x, header_bb.Min.y}, (ImVec2){x + 8 * dpi_scale, header_bb.Min.y + 4 * dpi_scale},
+                                 (ImVec2){x, header_bb.Min.y + 8 * dpi_scale}, col);
+    if (igIsWindowHovered(0) && igIsMouseHoveringRect((ImVec2){x - 3 * dpi_scale, header_bb.Min.y}, (ImVec2){x + 9 * dpi_scale, header_bb.Max.y}, true))
+      igSetTooltip("Savestate (tick %d)", savestate_tick);
+  }
+
   ImDrawList_PopClipRect(draw_list);
 }
 

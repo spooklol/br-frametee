@@ -53,6 +53,9 @@ typedef enum {
   ACTION_ENABLE_LINKED_COPY,
   ACTION_DISABLE_LINKED_COPY,
   ACTION_RELEASE_LINKED_KEYS,
+  // Only for games with FT_CAP_SAVESTATES (listed under Recording for them, hidden otherwise).
+  ACTION_SAVESTATE_SAVE,
+  ACTION_SAVESTATE_LOAD,
 
   // camera
   ACTION_ZOOM_IN,
