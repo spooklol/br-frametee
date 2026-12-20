@@ -129,7 +129,8 @@ static const zip_entry *zip_find(const zip *z, const char *name) {
   return NULL;
 }
 
-/* The entry's bytes, malloc'd. */
+/* The entry's bytes, malloc'd, with ZIP_PAD zero bytes after them. */
+#define ZIP_PAD 16
 static uint8_t *zip_read(const zip *z, const zip_entry *e, size_t *out_size) {
   const size_t lo = e->local_off;
   if (lo + 30 > z->size || rd32(z->data + lo) != 0x04034b50) return NULL;
@@ -139,14 +140,14 @@ static uint8_t *zip_read(const zip *z, const zip_entry *e, size_t *out_size) {
   if (e->method == 0 && e->usize > e->csize) return NULL;
   if (e->csize > INT_MAX || e->usize > INT_MAX) return NULL;
   if (e->method == 0) {
-    uint8_t *out = (uint8_t *)malloc(e->usize ? e->usize : 1);
+    uint8_t *out = (uint8_t *)calloc((size_t)e->usize + ZIP_PAD, 1);
     if (!out) return NULL;
     memcpy(out, z->data + start, e->usize);
     *out_size = e->usize;
     return out;
   }
   if (e->method != 8) return NULL;
-  uint8_t *out = (uint8_t *)malloc(e->usize ? e->usize : 1);
+  uint8_t *out = (uint8_t *)calloc((size_t)e->usize + ZIP_PAD, 1);
   if (!out) return NULL;
   const int n = stbi_zlib_decode_noheader_buffer((char *)out, (int)e->usize, (const char *)z->data + start, (int)e->csize);
   if (n < 0 || (uint32_t)n != e->usize) {
@@ -213,6 +214,17 @@ static int32_t sleb(const uint8_t **p) {
   return r;
 }
 
+/* true if [off, off + len) is inside the dex file */
+static bool dex_has(const dex *x, uint64_t off, uint64_t len) { return off <= x->n && len <= x->n - off; }
+
+/* a code item whose instructions and try table fit in the file */
+static bool dex_code_ok(const dex *x, uint32_t off) {
+  if (!off || !dex_has(x, off, 16)) return false;
+  const uint8_t *ci = x->d + off;
+  const uint64_t units = rd32(ci + 12), tries = rd16(ci + 6);
+  return dex_has(x, (uint64_t)off + 16, units * 2 + (units & 1) * 2 + tries * 8);
+}
+
 static bool dex_open(dex *x, const uint8_t *d, size_t n) {
   memset(x, 0, sizeof(*x));
   if (n < 0x70 || memcmp(d, "dex\n", 4) != 0) return false;
@@ -224,6 +236,10 @@ static bool dex_open(dex *x, const uint8_t *d, size_t n) {
   x->field_n = rd32(d + 0x50), x->field_off = rd32(d + 0x54);
   x->meth_n = rd32(d + 0x58), x->meth_off = rd32(d + 0x5c);
   x->cls_n = rd32(d + 0x60), x->cls_off = rd32(d + 0x64);
+  if (!dex_has(x, x->str_off, (uint64_t)x->str_n * 4) || !dex_has(x, x->type_off, (uint64_t)x->type_n * 4) ||
+      !dex_has(x, x->proto_off, (uint64_t)x->proto_n * 12) || !dex_has(x, x->field_off, (uint64_t)x->field_n * 8) ||
+      !dex_has(x, x->meth_off, (uint64_t)x->meth_n * 8) || !dex_has(x, x->cls_off, (uint64_t)x->cls_n * 32))
+    return false;
   x->strings = (struct obj **)calloc(x->str_n + 1, sizeof(void *));
   x->fields = (struct field **)calloc(x->field_n + 1, sizeof(void *));
   x->methods = (struct method **)calloc(x->meth_n + 1, sizeof(void *));
@@ -234,8 +250,11 @@ static bool dex_open(dex *x, const uint8_t *d, size_t n) {
 /* A string's MUTF-8 bytes (dex strings are NUL-terminated MUTF-8). */
 static const char *dex_str(const dex *x, uint32_t idx) {
   if (idx >= x->str_n) return "";
-  const uint8_t *p = x->d + rd32(x->d + x->str_off + idx * 4);
+  const uint32_t off = rd32(x->d + x->str_off + idx * 4);
+  if (off >= x->n) return "";
+  const uint8_t *p = x->d + off;
   uleb(&p);
+  if (p >= x->d + x->n || !memchr(p, 0, (size_t)(x->d + x->n - p))) return "";
   return (const char *)p;
 }
 
@@ -244,13 +263,27 @@ static const char *dex_type(const dex *x, uint32_t idx) {
   return dex_str(x, rd32(x->d + x->type_off + idx * 4));
 }
 
-static const char *proto_shorty(const dex *x, uint32_t proto) { return dex_str(x, rd32(x->d + x->proto_off + proto * 12)); }
+static const char *proto_shorty(const dex *x, uint32_t proto) {
+  return proto < x->proto_n ? dex_str(x, rd32(x->d + x->proto_off + proto * 12)) : "";
+}
+
+/* return type of a proto */
+static const char *proto_ret(const dex *x, uint32_t proto) {
+  return proto < x->proto_n ? dex_type(x, rd32(x->d + x->proto_off + proto * 12 + 4)) : "";
+}
+
+/* offset of a proto's parameter list, or 0 if it has none (or a bad one) */
+static uint32_t proto_list(const dex *x, uint32_t proto) {
+  if (proto >= x->proto_n) return 0;
+  const uint32_t off = rd32(x->d + x->proto_off + proto * 12 + 8);
+  if (!off || !dex_has(x, off, 4) || !dex_has(x, (uint64_t)off + 4, (uint64_t)rd32(x->d + off) * 2)) return 0;
+  return off;
+}
 
 /* "(params)ret" for a proto. malloc'd. */
 static char *proto_sig(const dex *x, uint32_t proto) {
-  const uint8_t *p = x->d + x->proto_off + proto * 12;
-  const char *ret = dex_type(x, rd32(p + 4));
-  const uint32_t params = rd32(p + 8);
+  const char *ret = proto_ret(x, proto);
+  const uint32_t params = proto_list(x, proto);
   size_t len = strlen(ret) + 3;
   uint32_t count = 0;
   const uint8_t *list = NULL;
@@ -500,7 +533,7 @@ static void parse_class(cls *c) {
   const uint8_t *cd = x->d + x->cls_off + c->def * 32;
   const uint32_t super_idx = rd32(cd + 8), ifaces_off = rd32(cd + 12), data_off = rd32(cd + 24), static_off = rd32(cd + 28);
   if (super_idx != 0xffffffffu) c->super = find_class(dex_type(x, super_idx));
-  if (ifaces_off) {
+  if (ifaces_off && dex_has(x, ifaces_off, 4) && dex_has(x, (uint64_t)ifaces_off + 4, (uint64_t)rd32(x->d + ifaces_off) * 2)) {
     const uint8_t *l = x->d + ifaces_off;
     c->iface_n = (int)rd32(l);
     c->ifaces = (const char **)zalloc(sizeof(char *) * (size_t)c->iface_n);
@@ -509,9 +542,11 @@ static void parse_class(cls *c) {
   c->kind = c->super ? c->super->kind : K_PLAIN;
   const int base = c->super ? c->super->slots : 0;
   c->slots = base;
-  if (!data_off) return;
+  if (!data_off || !dex_has(x, data_off, 1)) return;
   const uint8_t *p = x->d + data_off;
   const uint32_t sn = uleb(&p), in = uleb(&p), dn = uleb(&p), vn = uleb(&p);
+  /* each field takes at least 2 bytes and each method 3: more than the file holds means a broken class */
+  if (((uint64_t)sn + in) * 2 + ((uint64_t)dn + vn) * 3 > x->n - data_off) return;
   c->sf = (field *)zalloc(sizeof(field) * (sn ? sn : 1));
   c->inf = (field *)zalloc(sizeof(field) * (in ? in : 1));
   c->m = (method *)zalloc(sizeof(method) * ((dn + vn) ? dn + vn : 1));
@@ -519,6 +554,7 @@ static void parse_class(cls *c) {
   for (uint32_t i = 0; i < sn; ++i) {
     fidx += uleb(&p);
     uleb(&p);
+    if (fidx >= x->field_n) continue;
     const uint8_t *fi = x->d + x->field_off + fidx * 8;
     field *f = &c->sf[c->sf_n++];
     f->owner = c;
@@ -530,6 +566,7 @@ static void parse_class(cls *c) {
   for (uint32_t i = 0; i < in; ++i) {
     fidx += uleb(&p);
     uleb(&p);
+    if (fidx >= x->field_n) continue;
     const uint8_t *fi = x->d + x->field_off + fidx * 8;
     field *f = &c->inf[c->inf_n++];
     f->owner = c;
@@ -543,22 +580,23 @@ static void parse_class(cls *c) {
     for (uint32_t i = 0; i < n; ++i) {
       midx += uleb(&p);
       const uint32_t access = uleb(&p), code = uleb(&p);
+      if (midx >= x->meth_n) continue;
       const uint8_t *mi = x->d + x->meth_off + midx * 8;
       method *m = &c->m[c->m_n++];
       m->owner = c;
       m->x = x;
       m->access = access;
-      m->code = code ? x->d + code : NULL;
+      m->code = dex_code_ok(x, code) ? x->d + code : NULL;
       m->name = dex_str(x, rd32(mi + 4));
       m->sig = proto_sig(x, rd16(mi + 2));
       m->shorty = proto_shorty(x, rd16(mi + 2));
     }
   }
   /* initial static values */
-  if (static_off) {
+  if (static_off && dex_has(x, static_off, 1)) {
     const uint8_t *q = x->d + static_off;
     const uint32_t count = uleb(&q);
-    for (uint32_t i = 0; i < count && (int)i < c->sf_n; ++i) {
+    for (uint32_t i = 0; i < count && (int)i < c->sf_n && q < x->d + x->n; ++i) {
       const uint8_t h = *q++;
       const int type = h & 0x1f, arg = h >> 5;
       slot v;
@@ -830,11 +868,13 @@ static int init_class(cls *c) {
 }
 
 static const char *meth_sig(dex *x, uint32_t midx) {
+  if (midx >= x->meth_n) return "()V";
   if (!x->meth_sig[midx]) x->meth_sig[midx] = proto_sig(x, rd16(x->d + x->meth_off + midx * 8 + 2));
   return x->meth_sig[midx];
 }
 
 static field *resolve_field(dex *x, uint32_t fidx, bool want_static) {
+  if (fidx >= x->field_n) return NULL;
   if (x->fields[fidx]) return x->fields[fidx];
   const uint8_t *fi = x->d + x->field_off + fidx * 8;
   const char *cdesc = dex_type(x, rd16(fi));
@@ -914,6 +954,10 @@ static int service_call(const char *desc, const char *name, const char *sig, slo
 
 static int invoke(method *caller, int kind, uint32_t midx, slot *args, int nargs, slot *ret) {
   dex *x = caller->x;
+  if (midx >= x->meth_n) {
+    set_err("bad method index %u in %s.%s", midx, caller->owner->desc, caller->name);
+    return 1;
+  }
   const uint8_t *mi = x->d + x->meth_off + midx * 8;
   const char *cdesc = dex_type(x, rd16(mi));
   const char *name = dex_str(x, rd32(mi + 4));
@@ -1612,9 +1656,10 @@ static bool find_handler(method *m, uint32_t pc, obj *exc, uint32_t *target) {
     const uint16_t count = rd16(t + i * 8 + 4), hoff = rd16(t + i * 8 + 6);
     if (pc < start || pc >= start + count) continue;
     const uint8_t *h = handlers + hoff;
+    if (h >= m->x->d + m->x->n) return false;
     const int32_t size = sleb(&h);
     const int32_t n = size < 0 ? -size : size;
-    for (int32_t k = 0; k < n; ++k) {
+    for (int32_t k = 0; k < n && h < m->x->d + m->x->n; ++k) {
       const uint32_t type = uleb(&h), addr = uleb(&h);
       if (instance_of(exc, dex_type(m->x, type))) {
         *target = addr;
@@ -1911,8 +1956,7 @@ static int run(method *m, slot *args, int nargs, slot *ret) {
         count = OP_AA;
         for (int i = 0; i < count; ++i) regs[i] = FETCH(2) + (uint32_t)i;
       }
-      const uint8_t *mi = x->d + x->meth_off + midx * 8;
-      const char *shorty = proto_shorty(x, rd16(mi + 2));
+      const char *shorty = midx < x->meth_n ? proto_shorty(x, rd16(x->d + x->meth_off + midx * 8 + 2)) : "V";
       slot a[260];
       const int n = pack_args(shorty, kind == INV_STATIC, regs, count, R, a);
       result.j = 0;
@@ -2176,7 +2220,7 @@ static bool find_level_code(level_code *lc) {
       const uint8_t *mi = x->d + x->meth_off + i * 8;
       const uint32_t proto = rd16(mi + 2);
       if (strcmp(proto_shorty(x, proto), "LI") != 0) continue;
-      cls *world = find_class(dex_type(x, rd32(x->d + x->proto_off + proto * 12 + 4)));
+      cls *world = find_class(proto_ret(x, proto));
       if (world->native) continue;
       method *get = NULL;
       const char *vec = NULL;
@@ -2810,7 +2854,7 @@ static bool bike_call(method *m, slot *a, int n, slot *r) {
 
 /* The parameter type descriptors of a method id, up to `max`; returns the count. */
 static int proto_params(const dex *x, uint32_t proto, const char **out, int max) {
-  const uint32_t off = rd32(x->d + x->proto_off + proto * 12 + 8);
+  const uint32_t off = proto_list(x, proto);
   if (!off) return 0;
   const uint32_t n = rd32(x->d + off);
   for (uint32_t i = 0; i < n && (int)i < max; ++i) out[i] = dex_type(x, rd16(x->d + off + 4 + 2 * i));
@@ -2995,8 +3039,8 @@ static void find_fest(bike_scan *s, obj *some_powers) {
     for (uint32_t i = 0; i < x->meth_n && !s->fest; ++i) {
       const uint8_t *m = x->d + x->meth_off + i * 8;
       const uint32_t proto = rd16(m + 2);
-      const char *ret = dex_type(x, rd32(x->d + x->proto_off + proto * 12 + 4));
-      if (strcmp(ret, s->bike->desc) != 0 || rd32(x->d + x->proto_off + proto * 12 + 8) != 0) continue;
+      const char *ret = proto_ret(x, proto);
+      if (strcmp(ret, s->bike->desc) != 0 || proto_list(x, proto) != 0) continue;
       const char *owner = dex_type(x, rd16(m));
       if (strcmp(owner, s->bike->desc) == 0) continue;
       cls *c = find_class(owner);
@@ -3027,8 +3071,8 @@ static void find_fest_table(bike_scan *s) {
     for (uint32_t i = 0; i < x->meth_n && !s->fest_table; ++i) {
       const uint8_t *mid = x->d + x->meth_off + i * 8;
       const uint32_t proto = rd16(mid + 2);
-      if (rd32(x->d + x->proto_off + proto * 12 + 8) != 0) continue; /* no parameters */
-      const char *ret = dex_type(x, rd32(x->d + x->proto_off + proto * 12 + 4));
+      if (proto >= x->proto_n || rd32(x->d + x->proto_off + proto * 12 + 8) != 0) continue; /* no parameters */
+      const char *ret = proto_ret(x, proto);
       if (strncmp(ret, "Ljava/util/", 11) != 0 || !strstr(ret, "Map;")) continue;
       cls *c = find_class(dex_type(x, rd16(mid)));
       if (c->native) continue;
@@ -3120,17 +3164,18 @@ static int render_table_classes(bike_scan *s, cls **out, int max) {
     for (uint32_t c = 0; c < x->cls_n && n < max; ++c) {
       const uint8_t *cd = x->d + x->cls_off + c * 32;
       const uint32_t data_off = rd32(cd + 24);
-      if (!data_off) continue;
+      if (!data_off || !dex_has(x, data_off, 1)) continue;
       const uint8_t *p = x->d + data_off;
       const uint32_t sf = uleb(&p), inf = uleb(&p), dm = uleb(&p);
       uleb(&p);
+      if (((uint64_t)sf + inf) * 2 + (uint64_t)dm * 3 > x->n - data_off) continue;
       for (uint32_t i = 0; i < sf + inf; ++i) uleb(&p), uleb(&p);
       uint32_t midx = 0;
       bool hit = false;
       for (uint32_t i = 0; i < dm && !hit; ++i) {
         midx += uleb(&p);
         const uint32_t access = uleb(&p), code_off = uleb(&p);
-        if (!(access & 0x10000) || !(access & 0x8) || !code_off) continue; /* static constructor */
+        if (!(access & 0x10000) || !(access & 0x8) || !dex_code_ok(x, code_off)) continue; /* static constructor */
         const uint8_t *code = x->d + code_off;
         const uint32_t units = rd32(code + 12);
         const uint8_t *ins = code + 16;

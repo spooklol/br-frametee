@@ -308,7 +308,7 @@ static int parse_list(const char *json, int list, ucl_entry *out, int room) {
       }
       char value[512];
       p = json_string(p + 1, value, sizeof(value));
-      if (strcmp(key, "id") == 0) snprintf(cur.id, sizeof(cur.id), "%s", value);
+      if (strcmp(key, "id") == 0) snprintf(cur.id, sizeof(cur.id), "%s", strlen(value) <= UCL_ID_MAX ? value : ""); /* too long: dropped, not cut */
       else if (strcmp(key, "title") == 0) snprintf(cur.title, sizeof(cur.title), "%s", value);
       else if (strcmp(key, "thumb_url") == 0) snprintf(cur.thumb_url, sizeof(cur.thumb_url), "%s", value);
       --p;

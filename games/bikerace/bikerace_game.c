@@ -557,6 +557,11 @@ static bool parse_bike_line(const char *line, br_bike_params *b, br_bike_visual 
 #define BR_BIKE_MODDED_BASE 1000
 #define BR_BIKE_CUSTOM_BASE 2000
 
+/* set when "Keep saved stats" turned the built-in table into a list of its own: its first g_builtin_n
+ * bikes still go by their table number (they have no game type) */
+static bool g_builtin_list;
+static int32_t g_builtin_n;
+
 static bool bike_is_custom(int32_t index) { return index >= BR_CUSTOM_INDEX && index - BR_CUSTOM_INDEX < br_custom_count(); }
 
 static bool bike_is_modded(int32_t index) {
@@ -572,6 +577,7 @@ static int32_t bike_code(int32_t index) {
     for (int32_t i = 0; i <= index; ++i) n += bike_is_modded(i) ? 1 : 0;
     return BR_BIKE_MODDED_BASE + n;
   }
+  if (g_builtin_list) return index;
   return br_bike_get(index)->game_type;
 }
 
@@ -596,6 +602,7 @@ static int32_t bike_from_code(int64_t code) {
     index = code - BR_BIKE_CUSTOM_BASE < br_custom_count() ? BR_CUSTOM_INDEX + (int32_t)(code - BR_BIKE_CUSTOM_BASE) : -1;
   else if (!br_bikes_imported()) index = code >= 0 && code < br_bike_count() ? (int32_t)code : 0;
   else if (code > BR_BIKE_MODDED_BASE) index = bike_modded_index((int32_t)(code - BR_BIKE_MODDED_BASE));
+  else if (g_builtin_list) index = code >= 0 && code < g_builtin_n ? (int32_t)code : 0;
   else if (code >= 0) index = bike_vanilla_index((int32_t)code);
   return index >= 0 ? index : 0;
 }
@@ -613,6 +620,8 @@ static void bike_code_label(int32_t index, char *out, size_t size) {
 /* Reads bikes.txt and puts its bikes in use; without one, the built-in table is used. */
 static void load_bikes(const ft_engine_api *engine) {
   br_bikes_set(NULL, 0);
+  g_builtin_list = false;
+  g_builtin_n = 0;
   g_visual_count = 0;
   for (int i = 0; i < 17; ++i) g_visuals[i] = kBuiltinVisuals[i];
   g_visual_count = 17;
@@ -3350,20 +3359,26 @@ typedef struct removed_track {
   int32_t track, bike;
 } removed_track;
 typedef struct removed_list {
-  removed_track t[256];
-  int n;
+  removed_track *t;
+  int n, cap;
 } removed_list;
 
 static void collect_track(ft_game *game, int32_t track, int32_t bike, void *user) {
   (void)game;
   removed_list *l = (removed_list *)user;
-  if (l->n < 256) l->t[l->n++] = (removed_track){track, bike};
+  if (l->n == l->cap) {
+    const int cap = l->cap ? l->cap * 2 : 64;
+    removed_track *grown = (removed_track *)realloc(l->t, sizeof(*grown) * (size_t)cap);
+    if (!grown) return;
+    l->t = grown;
+    l->cap = cap;
+  }
+  l->t[l->n++] = (removed_track){track, bike};
 }
 
 /* Deletes custom slot k: its tracks go back to Regular, the tracks on later slots keep their bike. */
 static void custom_delete(ft_game *game, int32_t k) {
-  static removed_list l;
-  l.n = 0;
+  removed_list l = {0};
   for_each_track(game, collect_track, &l);
   br_custom_remove(k);
   const int32_t regular = br_bikes_imported() ? bike_vanilla_index(0) : 0;
@@ -3373,6 +3388,7 @@ static void custom_delete(ft_game *game, int32_t k) {
     const int32_t now = slot == k ? (regular >= 0 ? regular : 0) : l.t[i].bike - 1;
     game->engine->set_starting_int(l.t[i].track, "bike", bike_code(now));
   }
+  free(l.t);
 }
 
 /* One float stat: changes ride at once; letting go puts the bike back at the start when `respawn`. */
@@ -3609,9 +3625,10 @@ static void player_panel(ft_game *game, const ft_ui_frame *frame) {
   int modded = 0;
   for (int32_t i = 0; i < br_bike_count(); ++i) modded += bike_is_modded(i) ? 1 : 0;
   if (modded == 0 && g_bike_list_modded == 1) g_bike_list_modded = 0;
-  igRadioButton_IntPtr(br_bikes_imported() ? "Vanilla" : "Built-in", &g_bike_list_modded, 0);
+  const bool imported = br_bikes_imported() && !g_builtin_list;
+  igRadioButton_IntPtr(imported ? "Vanilla" : "Built-in", &g_bike_list_modded, 0);
   if (igIsItemHovered(0))
-    igSetTooltip(br_bikes_imported() ? "The game's own bikes." : "Import the APK to get every bike in it, modded bikes included.");
+    igSetTooltip(imported ? "The game's own bikes." : "Import the APK to get every bike in it, modded bikes included.");
   if (modded > 0) {
     igSameLine(0.f, 12.f);
     char modded_label[32];
@@ -4024,6 +4041,7 @@ static int32_t bike_add_saved(const track_bike_record *rec) {
     if (b->id && strcmp(b->id, saved_id) == 0 && bike_physics_equal(b, &rec->params)) return i;
   }
   const int32_t n = br_bike_count();
+  const bool builtin = !br_bikes_imported() || g_builtin_list;
   br_bike_params *list = (br_bike_params *)calloc((size_t)n + 1, sizeof(*list));
   char **strings = (char **)calloc((size_t)(n + 1) * 2, sizeof(*strings));
   if (!list || !strings) {
@@ -4051,6 +4069,10 @@ static int32_t bike_add_saved(const track_bike_record *rec) {
   list[n].id = strings[2 * n];
   list[n].name = strings[2 * n + 1];
   br_bikes_set(list, n + 1);
+  if (builtin && !g_builtin_list) {
+    g_builtin_list = true;
+    g_builtin_n = n;
+  }
   /* drawn as the bike it was saved as when that bike is still in the list (only its stats changed), else Regular */
   if (n < BR_MAX_BIKES && g_visual_count > 0) {
     br_bike_visual look = g_visuals[0];
@@ -4460,8 +4482,18 @@ static bool has_suffix(const char *s, const char *suffix) {
 /* Deletes the files in `dir` (not below it) that an import writes, then the folder if empty. */
 static int clear_import_dir(const char *dir) {
   int removed = 0;
-  char names[1024][128];
-  int n = 0;
+  char **names = NULL;
+  int n = 0, cap = 0;
+#define KEEP_NAME(s)                                                                  \
+  do {                                                                                \
+    if (n == cap) {                                                                   \
+      char **grown = (char **)realloc(names, sizeof(char *) * (size_t)(cap ? cap * 2 : 256)); \
+      if (!grown) break;                                                              \
+      names = grown;                                                                  \
+      cap = cap ? cap * 2 : 256;                                                      \
+    }                                                                                 \
+    if ((names[n] = strdup(s)) != NULL) ++n;                                          \
+  } while (0)
 #ifdef _WIN32
   char pattern[1200];
   snprintf(pattern, sizeof(pattern), "%s/*", dir);
@@ -4469,15 +4501,15 @@ static int clear_import_dir(const char *dir) {
   intptr_t h = _findfirst(pattern, &fd);
   if (h != -1) {
     do {
-      if (!(fd.attrib & _A_SUBDIR) && n < 1024) snprintf(names[n++], sizeof(names[0]), "%s", fd.name);
+      if (!(fd.attrib & _A_SUBDIR)) KEEP_NAME(fd.name);
     } while (_findnext(h, &fd) == 0);
     _findclose(h);
   }
 #else
   DIR *d = opendir(dir);
   if (d) {
-    for (struct dirent *e; (e = readdir(d)) != NULL && n < 1024;)
-      if (e->d_name[0] != '.') snprintf(names[n++], sizeof(names[0]), "%s", e->d_name);
+    for (struct dirent *e; (e = readdir(d)) != NULL;)
+      if (e->d_name[0] != '.') KEEP_NAME(e->d_name);
     closedir(d);
   }
 #endif
@@ -4490,6 +4522,9 @@ static int clear_import_dir(const char *dir) {
     snprintf(path, sizeof(path), "%s/%s", dir, f);
     if (remove(path) == 0) removed++;
   }
+#undef KEEP_NAME
+  for (int i = 0; i < n; ++i) free(names[i]);
+  free(names);
 #ifdef _WIN32
   _rmdir(dir);
 #else
