@@ -1235,6 +1235,7 @@ static ft_level *level_from_bytes(const uint8_t *data, size_t size, const char *
     free(level);
     return NULL;
   }
+  br_track_prepare(&level->track);
   level->raw = (uint8_t *)malloc(size);
   if (level->raw) {
     memcpy(level->raw, data, size);
@@ -5072,6 +5073,7 @@ FT_GAME_EXPORT bool br_edit_set_level_track(ft_level *level, const void *bytes, 
     return false;
   }
   memcpy(raw, bytes, size);
+  br_track_prepare(&t);
   const br_vec moved = {t.start.x - L->track.start.x, t.start.y - L->track.start.y};
 
   br_track_free(&L->track);

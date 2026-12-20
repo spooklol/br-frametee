@@ -43,6 +43,8 @@ typedef struct br_track {
   int32_t bucket_count;
 
   br_vec min, max; /* extent of all segment endpoints */
+
+  struct br_quick *quick; /* what br_track_prepare readied for faster stepping, or NULL */
 } br_track;
 
 /* Constants the game hard-codes for every bike. Only a bike with `tuned` set reads its own copy; every
@@ -187,6 +189,9 @@ bool br_hanging_fix(void);
 float br_tilt_from_degrees(float degrees);
 
 bool br_track_load(br_track *track, const uint8_t *data, size_t size);
+/* Readies a loaded track for faster stepping. Optional, and the physics is the same bit for bit: for a track that
+ * is going to be ridden. A track whose lines change has to be loaded (and prepared) again. */
+void br_track_prepare(br_track *track);
 void br_track_free(br_track *track);
 
 const br_bike_params *br_bike_get(int32_t index);
