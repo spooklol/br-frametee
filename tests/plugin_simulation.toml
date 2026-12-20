@@ -1,3 +1,0 @@
-name = "Simulation integration test"
-description = "Headless test of the generic plugin simulation API"
-game = "@SM64_PLUGIN_GAME_ID@"

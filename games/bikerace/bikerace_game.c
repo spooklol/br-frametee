@@ -1,3 +1,4 @@
+// Bike Race implementation by spooklol
 /* FrameTee game module: Bike Race.
  *
  * Glue between FrameTee's game ABI and the physics in br_sim.c. Tracks are read

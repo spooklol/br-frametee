@@ -128,8 +128,7 @@ set(SRCS
 find_package(Vulkan REQUIRED)
 
 # Try to find an existing glfw3 installation first; fall back to fetching it if unavailable.
-# 3.4 is a hard minimum: raylib (games/example_platformer) uses GLFW 3.4-only API
-# such as GLFW_MOUSE_PASSTHROUGH and glfwGetPlatform.
+# 3.4 is a hard minimum: 3.4-only API such as glfwGetPlatform is used.
 # On Windows it is always the fetched one, with its event loop changed by
 # cmake/glfw/patch_win32_mouse_motion.cmake: stock GLFW's loop does not end while a
 # mouse polling at 4-8 kHz moves, which stalls the whole editor.
@@ -165,8 +164,7 @@ if(NOT glfw3_FOUND)
     FetchContent_MakeAvailable(glfw)
     # the fetched library is static and ends up inside loadable game modules
     set_target_properties(glfw PROPERTIES POSITION_INDEPENDENT_CODE ON)
-    # raylib's cmake/GlfwImport.cmake keys off glfw3_FOUND; without this it also
-    # adds its own bundled glfw and collides with the target created above.
+    # so that nothing added later fetches or adds a glfw of its own
     set(glfw3_FOUND TRUE)
 endif()
 
@@ -291,23 +289,6 @@ set(CGLM_SHARED OFF CACHE BOOL "Do not build cglm as a shared library" FORCE)
 add_subdirectory(libs/cglm)
 set_target_properties(cglm PROPERTIES POSITION_INDEPENDENT_CODE ON)
 add_subdirectory(libs/nfd)
-# Super Mario 64: the game as a library (libs/sm64_physics, self-contained),
-# once per version, and its modules (games/sm64). They run with the user's ROM.
-option(FRAMETEE_BUILD_SM64 "Build the native SM64 game module" OFF)
-if(FRAMETEE_BUILD_SM64)
-    # Shared: each version's module and its plugins use one copy of the game.
-    # One library per version (sm64_physics_us, _jp, _eu, _sh), each a game
-    # module of its own (games/sm64).
-    set(SM64_PHYSICS_SHARED ON CACHE BOOL "Build sm64_physics as a shared library" FORCE)
-    set(FRAMETEE_SM64_VERSIONS us jp eu sh)
-    foreach(SM64_VERSION ${FRAMETEE_SM64_VERSIONS})
-        set(SM64_TARGET_SUFFIX "_${SM64_VERSION}")
-        add_subdirectory(libs/sm64_physics "${CMAKE_BINARY_DIR}/libs/sm64_physics_${SM64_VERSION}")
-    endforeach()
-    unset(SM64_VERSION)
-    unset(SM64_TARGET_SUFFIX)
-endif()
-
 target_link_libraries(${PROJECT_NAME} PRIVATE
     nfd
     stb
@@ -535,7 +516,7 @@ add_custom_command(
     COMMENT "Creating games directory in build folder"
 )
 
-# Which of the bundled modules to build, by directory name (e.g. "bikerace;ddnet"); empty builds
+# Which of the bundled modules to build, by directory name (e.g. "bikerace"); empty builds
 # them all. The others stay in games/ untouched, they are just not built, so the editor cannot
 # find them.
 set(FRAMETEE_GAMES "" CACHE STRING "Bundled game modules to build (semicolon list of games/ directory names); empty builds all")
@@ -579,9 +560,7 @@ endif()
 # the same way the engine's own are.
 #
 # This runs after the modules are added so that a game left out of the build
-# leaves its data out with it. data/games/tmuf alone is 1.7 GB of Packs and
-# GameData that no build without a tmuf module can use, and the glob is not free
-# either: CONFIGURE_DEPENDS re-walks every directory it covers on each build. A
+# leaves its data out with it: CONFIGURE_DEPENDS re-walks every directory it covers on each build. A
 # data directory with no games/<id> beside it belongs to a module built out of
 # tree, so it is always copied.
 set(GAME_ASSET_GLOBS "")
@@ -639,16 +618,11 @@ file(GLOB_RECURSE GAME_ASSET_SOURCES CONFIGURE_DEPENDS
 set(GAME_ASSET_OUTPUTS "")
 foreach(ASSET ${GAME_ASSET_SOURCES})
     # Per-game ignore rules describe source-tree housekeeping, never runtime
-    # assets. SM64 stages platform-specific locked runtimes separately below.
-    if(ASSET MATCHES "/\\.gitignore$" OR ASSET MATCHES "/games/sm64/runtime/")
+    # assets.
+    if(ASSET MATCHES "/\\.gitignore$")
         continue()
     endif()
     if(ASSET MATCHES "/shaders/.*\\.(glsl|spv)$")
-        continue()
-    endif()
-    # The SM64 ROM is always supplied beside the executable by the player.
-    # Do not copy an arbitrary local ROM into build or release data.
-    if(ASSET MATCHES "/games/sm64/.*\\.(n64|N64|z64|Z64|v64|V64)$")
         continue()
     endif()
     file(RELATIVE_PATH ASSET_REL "${CMAKE_SOURCE_DIR}/data" "${ASSET}")
@@ -670,9 +644,6 @@ foreach(ASSET ${GAME_ASSET_SOURCES})
 endforeach()
 add_custom_target(copy_game_assets ALL DEPENDS ${GAME_ASSET_OUTPUTS})
 add_dependencies(${PROJECT_NAME} copy_game_assets)
-if(TARGET sm64_version_data)
-    add_dependencies(sm64_version_data compile_game_shaders copy_game_assets)
-endif()
 
 # =================================================================================================
 # PLUGINS INTEGRATION
@@ -773,7 +744,7 @@ install(TARGETS ${PROJECT_NAME}
     RUNTIME DESTINATION "." COMPONENT Runtime
 )
 
-# These are the fonts loaded by the UI and the DDNet renderer. Keep their
+# These are the fonts loaded by the UI. Keep their
 # licenses beside them; JetBrains Mono and the legacy engine texture directory
 # are not runtime inputs.
 install(FILES
@@ -789,76 +760,6 @@ install(FILES ${SHADER_OUTPUTS}
     DESTINATION "data/shaders"
     COMPONENT Runtime
 )
-
-if(TARGET ddnet_game)
-    # (and Unique Race, its other backend, built from the same sources, which reads DDNet's data)
-    install(TARGETS ddnet_game unique_game
-        RUNTIME DESTINATION "games" COMPONENT Runtime
-        LIBRARY DESTINATION "games" COMPONENT Runtime
-    )
-
-    # PNG assets are copied from the source tree and SPIR-V files are generated
-    # in the build tree. Source GLSL is useful for development, not at runtime.
-    install(DIRECTORY "${CMAKE_BINARY_DIR}/data/games/ddnet/"
-        DESTINATION "data/games/ddnet"
-        COMPONENT Runtime
-        FILES_MATCHING
-        PATTERN "*.png"
-        PATTERN "*.spv"
-        PATTERN "*.flac"
-        PATTERN "LICENSE.txt"
-    )
-
-    # DDNet's physics libraries are shared on ELF and static on Windows. Only
-    # shared targets need to be present in the runtime component.
-    foreach(DDNET_RUNTIME_TARGET ddnet_physics unique_physics ddnet_map_loader)
-        if(TARGET ${DDNET_RUNTIME_TARGET})
-            get_target_property(DDNET_RUNTIME_TARGET_TYPE ${DDNET_RUNTIME_TARGET} TYPE)
-            if(DDNET_RUNTIME_TARGET_TYPE STREQUAL "SHARED_LIBRARY")
-                if(NOT DDNET_RUNTIME_TARGET STREQUAL "ddnet_map_loader")
-                    set(DDNET_RUNTIME_DESTINATION "libs/${DDNET_RUNTIME_TARGET}")
-                else()
-                    set(DDNET_RUNTIME_DESTINATION "libs/ddnet_physics/libs/ddnet_map_loader")
-                endif()
-                install(TARGETS ${DDNET_RUNTIME_TARGET}
-                    RUNTIME DESTINATION "${DDNET_RUNTIME_DESTINATION}" COMPONENT Runtime
-                    LIBRARY DESTINATION "${DDNET_RUNTIME_DESTINATION}" COMPONENT Runtime
-                )
-            endif()
-        endif()
-    endforeach()
-endif()
-
-if(TARGET sm64_game)
-    # The source GLSL stays in the checkout; the compiled shaders are the
-    # runtime assets that accompany the modules and native SM64 libraries.
-    # Every version's module reads them from its own data directory.
-    foreach(SM64_GAME_DATA sm64 sm64_jp sm64_eu sm64_sh)
-        install(DIRECTORY "${CMAKE_BINARY_DIR}/data/games/sm64/"
-            DESTINATION "data/games/${SM64_GAME_DATA}"
-            COMPONENT Runtime
-            FILES_MATCHING
-            PATTERN "*.spv"
-            PATTERN "thumbnail*.png"
-        )
-    endforeach()
-endif()
-
-if(TARGET tmuf_game)
-    install(TARGETS tmuf_game
-        RUNTIME DESTINATION "games" COMPONENT Runtime
-        LIBRARY DESTINATION "games" COMPONENT Runtime
-    )
-    # The proprietary Packs and GameData directories must come from the user's
-    # own TMUF installation. Never pick those ignored local files up in a
-    # release made from a developer checkout.
-    install(FILES
-        "${CMAKE_SOURCE_DIR}/data/games/tmuf/README.txt"
-        "${CMAKE_SOURCE_DIR}/data/games/tmuf/thumbnail.png"
-        DESTINATION "data/games/tmuf"
-        COMPONENT Runtime
-    )
-endif()
 
 if(TARGET bikerace_game)
     install(TARGETS bikerace_game

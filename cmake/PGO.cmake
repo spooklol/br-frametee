@@ -2,7 +2,7 @@
 #
 # Two-stage build. Configure with -DPGO_STAGE=GENERATE, build, run a
 # representative workload, merge the raw profiles, then reconfigure with
-# -DPGO_STAGE=USE. scripts/pgo_build.sh drives the whole sequence.
+# -DPGO_STAGE=USE.
 #
 # Instrumented shared libraries and the executable each write their own raw
 # profile, so the profile path keeps clang's %m (per-image signature) pattern
@@ -19,8 +19,7 @@ set(PGO_PROFILE_DATA "${CMAKE_BINARY_DIR}/pgo/merged.profdata" CACHE FILEPATH
 if(PGO_STAGE STREQUAL "USE" AND NOT EXISTS "${PGO_PROFILE_DATA}")
     message(FATAL_ERROR
         "PGO_STAGE=USE but no merged profile at ${PGO_PROFILE_DATA}.\n"
-        "Run the GENERATE stage and merge the raw profiles first "
-        "(see scripts/pgo_build.sh).")
+        "Run the GENERATE stage and merge the raw profiles first.")
 endif()
 
 # Applies the flags for the current PGO_STAGE to a target. A no-op when

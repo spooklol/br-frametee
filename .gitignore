@@ -1,7 +1,5 @@
 build
 debug
-build-sm64
-build-tmuf
 release
 build-bench
 .cache
@@ -20,17 +18,12 @@ perfwork
 discord*
 plugins/u*
 
-# Rust example game module build output
-games/*/target/
-data/games/tmuf/Packs
-data/games/tmuf/GameData
 # Bike Race tracks and thumbnail are imported from each user's own APK (data/games/bikerace/README.txt)
 data/games/bikerace/tracks
 data/games/bikerace/thumbnail.png
 
 # Untracked project checkouts
 *.auto
-!tests/ddnet_project_roundtrip.auto
 *.log
 
 docs/branding

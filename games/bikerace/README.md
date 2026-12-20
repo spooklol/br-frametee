@@ -1,5 +1,7 @@
 # Bike Race module
 
+Bike Race implementation by spooklol.
+
 A FrameTee game module for Bike Race (Top Free Games). It simulates the bike on a built-in track,
 deterministically, at 60 ticks per second, so FrameTee's editor (timeline, seeking, prediction)
 works on it the same way it does for any FrameTee game.

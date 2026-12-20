@@ -1,6 +1,6 @@
 # FrameTee-BR
 
-A TAS editor for Bike Race, built on [FrameTee](https://github.com/Teero888/frametee) by Teero888.
+A TAS editor for Bike Race by spooklol, built on [FrameTee](https://github.com/Teero888/frametee) by Teero888.
 
 It's based on the Android version of Bike Race and supports all main and modded bikes and levels.
 
@@ -79,6 +79,8 @@ Windows and Linux are currently supported. On Windows, build with MinGW (MSVC is
 ## Credits
 
 FrameTee-BR is a fork of [FrameTee](https://github.com/Teero888/frametee) by Teero888. The core editor is their work; this fork adds Bike Race support. Other game modules from the original project have been removed.
+
+The Bike Race implementation was made by spooklol.
 
 Bike Race is a game by Top Free Games. This project is not affiliated with or endorsed by them.
 

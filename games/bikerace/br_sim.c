@@ -1,3 +1,4 @@
+// Bike Race implementation by spooklol
 /* Bike Race physics simulation. See br_sim.h and README.md. */
 #include "br_sim.h"
 

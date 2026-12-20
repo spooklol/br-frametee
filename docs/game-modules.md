@@ -15,8 +15,8 @@ single symbol. It links no engine code, shares no allocator, and needs no build
 system of ours, so it can be written in any language that can produce a
 C-callable shared library.
 
-Four modules ship in [`games/`](../games), deliberately in different languages
-and different dimensions:
+This fork ships one module, [`games/bikerace`](../games/bikerace). The examples below are the modules of the
+original FrameTee ([`games/`](https://github.com/Teero888/frametee/tree/master/games) there), deliberately in different languages and different dimensions:
 
 | Module | Language | What it shows |
 | --- | --- | --- |
@@ -537,7 +537,7 @@ reason.
 
 ### In C++ with raylib
 
-[`games/example_platformer`](../games/example_platformer) is a complete
+[`games/example_platformer`](https://github.com/Teero888/frametee/tree/master/games/example_platformer) is a complete
 single-player platformer backed by raylib. Its world uses raylib vectors,
 collision helpers, colour conversion and math. It deliberately does not call
 `InitWindow`: FrameTee owns the Vulkan window, so the adapter translates
@@ -545,7 +545,7 @@ raylib-owned presentation data into `ft_engine_api` draw commands.
 
 ### In Rust with Bevy
 
-[`games/example_rust`](../games/example_rust) mirrors the header by hand in
+[`games/example_rust`](https://github.com/Teero888/frametee/tree/master/games/example_rust) mirrors the header by hand in
 `src/abi.rs` (`#[repr(C)]` throughout, no bindgen) and implements the module in
 `src/lib.rs`. Bevy ECS owns its entity, position/velocity components, input and
 tick resources, and its explicitly ordered single-threaded schedule. FrameTee

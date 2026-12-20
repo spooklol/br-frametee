@@ -60,9 +60,6 @@ jobs:
         -DFRAMETEE_GAMES=bikerace
         -DFRAMETEE_DEFAULT_GAME=bikerace
         '-DFRAMETEE_PLUGIN_ALLOWLIST=example_c;example_cpp;random_input_filler'
-        -DFRAMETEE_BUILD_CUBE_EXAMPLE=OFF
-        -DFRAMETEE_BUILD_PLATFORMER_EXAMPLE=OFF
-        -DFRAMETEE_BUILD_RUST_EXAMPLE=OFF
         -DFRAMETEE_REQUIRE_VIDEO_EXPORT=ON
 
     - name: Build
@@ -282,9 +279,6 @@ jobs:
         -DFRAMETEE_GAMES=bikerace
         -DFRAMETEE_DEFAULT_GAME=bikerace
         '-DFRAMETEE_PLUGIN_ALLOWLIST=example_c;example_cpp;random_input_filler'
-        -DFRAMETEE_BUILD_CUBE_EXAMPLE=OFF
-        -DFRAMETEE_BUILD_PLATFORMER_EXAMPLE=OFF
-        -DFRAMETEE_BUILD_RUST_EXAMPLE=OFF
         -DFRAMETEE_REQUIRE_VIDEO_EXPORT=ON
 
     - name: Build
@@ -321,7 +315,7 @@ jobs:
         # dependency report in the runner temp directory, outside the release.
         runtime_list="$RUNNER_TEMP/frametee-runtime-dlls.txt"
         # games/ too: the engine adds it to the DLL search path (fs_load_library),
-        # where a plugin finds a game's library (the profiler links SM64's).
+        # where a plugin finds a game's library.
         export PATH="$PWD/artifact/frametee-windows:$PWD/artifact/frametee-windows/games:$PATH"
         while IFS= read -r binary; do
           ldd "$binary" || true
