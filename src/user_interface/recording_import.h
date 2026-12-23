@@ -2,6 +2,8 @@
 #define RECORDING_IMPORT_H
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <types.h>
 
 // Importing a recording (a DDNet demo) as a new timeline group: one track per chosen player, each
@@ -22,6 +24,9 @@ bool recording_import_finish(ui_handler_t *ui);
 // Chooses every player of the recording rather than the suggested ones, for a finish to follow
 // (a benchmark draws all of them, as the game's own demo player does).
 void recording_import_choose_all(ui_handler_t *ui);
+// Imports a recording the game already has the bytes of, without asking: a new group with the suggested
+// players, starting where the active group does. `prop_id` (or NULL) is a starting property they get.
+bool recording_import_data(ui_handler_t *ui, const char *name, const void *data, size_t size, const char *prop_id, int64_t value);
 // The import dialog, once per frame.
 void recording_import_render(ui_handler_t *ui);
 // Whether an import dialog is up. The start screen stays away meanwhile, even with no level loaded:

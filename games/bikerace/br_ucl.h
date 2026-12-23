@@ -11,6 +11,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #define BR_UCL_ID_PREFIX "ucl_"
 #define BR_UCL_DEFAULT_SERVER "https://e.breaddevv.com/bikerace-level-editor-xk0g1ip0vecy87dk2osaic2zn"
@@ -30,5 +31,7 @@ const char *br_ucl_code(const char *id);
 
 /* Releases the thumbnails' textures. */
 void br_ucl_shutdown(const ft_engine_api *engine);
+
+void br_md5(const uint8_t *msg, size_t len, uint8_t out[16]);
 
 #endif

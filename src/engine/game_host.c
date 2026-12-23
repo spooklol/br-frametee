@@ -908,6 +908,13 @@ uint32_t gh_audio_ambient(game_host_t *host, int world_index, int64_t key, ft_au
 
 bool game_has_recordings(const game_host_t *host) { return game_has_cap(host, FT_CAP_RECORDINGS); }
 
+bool gh_recording_request(game_host_t *host) {
+  REQUIRE_GAME(false);
+  if (!m->recording_request) return false;
+  m->recording_request(host->instance);
+  return true;
+}
+
 ft_recording *gh_recording_open(game_host_t *host, const void *data, size_t size, const char *name,
                                 bool (*progress)(void *user, float fraction), void *progress_user, char *error, size_t error_size) {
   if (error && error_size) error[0] = '\0';

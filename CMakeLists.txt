@@ -300,6 +300,9 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
     ${PLATFORM_LIBS}
     Vulkan::Vulkan
 )
+if(WIN32)
+    target_link_libraries(${PROJECT_NAME} PRIVATE dwmapi)
+endif()
 
 # jemalloc as the allocator since it's quite a bit faster
 option(FRAMETEE_JEMALLOC "Link jemalloc as the allocator (Linux)" ON)

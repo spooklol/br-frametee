@@ -16,6 +16,7 @@ add_library(bikerace_game MODULE
     br_sim.c
     br_import.c
     br_ucl.c
+    br_replay.c
 )
 
 set_target_properties(bikerace_game PROPERTIES

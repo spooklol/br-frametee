@@ -215,6 +215,16 @@ UCLs are drawn with World 1's art: its background and its track.
 track the bike crosses the line (coasting over it after the last input counts, up to 10 s after the
 track ends); a run that does not finish says `unfinished`.
 
+## Replays
+
+**Replay** in the Players window takes a multiplayer link (`bikerace.me` or `me.breaddevv.com`) and adds
+the linked player's fastest finished run on the open level, with the selected track's bike, as a new group.
+**Search maps with MP link** on the start screen lists every map and bike the player has a finished run of;
+clicking one opens the map with that bike and the replay.
+A link names a player, and a match keeps only its last two races, so older runs are gone. The game stores
+ten poses a second; the ticks between are interpolated. A replay has no inputs. The search uses the game's
+own match store, read only, with an anonymous device id kept in the module's cache (`br_replay.c`).
+
 ## Playing a TAS back in the real game (videos)
 
 FrameTee exports the selected track's run with **Bike Race > Export TAS playback (.brtas)...** in the
@@ -327,6 +337,8 @@ regular bike's): Rainbow top speed 210, power 42, brake 20, lean 2, gravity -11.
 
 ## Engine changes this module relies on
 
+- `ft_engine_api.import_recording` and `ft_game_module.recording_request` (ABI 39,
+  `src/user_interface/recording_import.c`): the module brings in replays itself.
 - `include/frametee/game_abi.h`, `src/user_interface/timeline/` and `src/user_interface/keybinds.c`:
   the savestate capability (`FT_CAP_SAVESTATES`), its keybinds and ruler flag.
 - `FT_INPUT_FLAG_RECORDING_MOUSE_X` (`game_abi.h`, `src/engine/input_record.c`,

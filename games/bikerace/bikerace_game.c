@@ -15,6 +15,7 @@
 #include <frametee/game_abi.h>
 
 #include "br_import.h"
+#include "br_replay.h"
 #include "br_sim.h"
 #include "br_ucl.h"
 
@@ -363,6 +364,7 @@ typedef struct index_entry {
   int segs;
 } index_entry;
 
+static unsigned g_level_opens; /* levels opened so far (a replay from the maps menu waits for its own) */
 static index_entry g_index[BR_MAX_LEVELS];
 static int g_index_count = -1; /* -1: not loaded yet */
 
@@ -1497,7 +1499,7 @@ static ft_level *level_load_blank(ft_game *game) {
   if (!level) return NULL;
   snprintf(level->name, sizeof(level->name), "Blank level");
   level_visual_load(game->engine, level);
-  game->current_level = level;
+  game->current_level = level, ++g_level_opens;
   return level;
 }
 
@@ -1536,7 +1538,7 @@ static ft_level *level_load_path(ft_game *game, const char *path, const char *va
   if (level) level_name_ucl(api, level);
   if (level) {
     level_visual_load(api, level);
-    game->current_level = level;
+    game->current_level = level, ++g_level_opens;
   }
   return level;
 }
@@ -1555,7 +1557,7 @@ static ft_level *level_load_memory(ft_game *game, const void *data, size_t size,
   if (level && game) {
     level_name_ucl(game->engine, level); /* a UCL keeps its name in a project too */
     level_visual_load(game->engine, level);
-    game->current_level = level;
+    game->current_level = level, ++g_level_opens;
   }
   return level;
 }
@@ -1651,6 +1653,126 @@ static void world_step(ft_game *game, ft_world *w, const void *inputs, uint32_t 
   w->tick++;
   if (w->bike.crashed && w->crash_tick < 0) w->crash_tick = w->tick;
   if (w->bike.finished && w->finish_tick < 0) w->finish_tick = w->tick;
+}
+
+/* ---- replays (br_replay.c) ----------------------------------------------------- */
+
+struct ft_recording {
+  br_replay replay;
+  char name[96];
+};
+
+static ft_recording *recording_open(ft_game *game, const void *data, size_t size, const char *name,
+                                    bool (*progress)(void *user, float fraction), void *progress_user, char *error, size_t error_size) {
+  (void)game;
+  (void)progress;
+  (void)progress_user;
+  ft_recording *r = (ft_recording *)calloc(1, sizeof(*r));
+  if (!r) return NULL;
+  snprintf(r->name, sizeof(r->name), "%s", name ? name : "Replay");
+  if (br_replay_parse(&r->replay, data, size, error, error_size)) return r;
+  free(r);
+  return NULL;
+}
+
+static void recording_destroy(ft_game *game, ft_recording *r) {
+  (void)game;
+  if (!r) return;
+  br_replay_free(&r->replay);
+  free(r);
+}
+
+static bool recording_info(ft_game *game, const ft_recording *r, ft_recording_info *out) {
+  (void)game;
+  if (!r || !out) return false;
+  *out = (ft_recording_info){.struct_size = sizeof(*out),
+                             .name = r->name,
+                             .first_tick = 0,
+                             .last_tick = r->replay.last_tick,
+                             .player_count = 1,
+                             .ticks_are_states = true};
+  return true;
+}
+
+static bool recording_player(ft_game *game, const ft_recording *r, uint32_t index, ft_recording_player *out) {
+  (void)game;
+  if (!r || index != 0 || !out) return false;
+  *out = (ft_recording_player){
+      .struct_size = sizeof(*out), .name = r->replay.player, .first_tick = 0, .last_tick = r->replay.last_tick, .suggested = true};
+  return true;
+}
+
+static bool recording_level_matches(ft_game *game, const ft_recording *r, const ft_level *level) {
+  (void)game;
+  return r && level && level->world == r->replay.world && level->level + 1 == r->replay.level;
+}
+
+static void recording_tick_flags(ft_game *game, const ft_recording *r, int32_t player, int32_t first_tick, uint32_t count, uint8_t *out) {
+  (void)game;
+  for (uint32_t i = 0; r && player == 0 && i < count; ++i) {
+    const int32_t tick = first_tick + (int32_t)i;
+    out[i] = tick < 0 || tick > r->replay.last_tick ? 0
+                                                    : (uint8_t)(FT_RECORDING_TICK_PRESENT | (tick % 6 ? FT_RECORDING_TICK_APPROXIMATED : 0));
+  }
+}
+
+/* A replay holds poses, not inputs. */
+static bool recording_input(ft_game *game, const ft_recording *r, int32_t player, int32_t tick, void *out_record) {
+  (void)game, (void)r, (void)player, (void)tick, (void)out_record;
+  return false;
+}
+
+/* The bike as the replay has it at a tick: the rider where it was, the wheels where the bike's frame
+ * puts them, as the game draws a ghost. Speeds come from the tick before. */
+static void replay_place(ft_world *w, const ft_recording *r, int32_t tick) {
+  br_bike start;
+  br_bike_spawn(&start, NULL, w->bike.bike_index);
+  br_mass *const mass = w->bike.m;
+  const int32_t from = tick > 0 ? tick - 1 : 0;
+  double now[3], before[3];
+  br_replay_pose(&r->replay, tick, now);
+  br_replay_pose(&r->replay, from, before);
+  for (int i = 0; i < BR_MASS_COUNT; ++i) {
+    const double x = start.m[i].pos.x - start.m[BR_RIDER].pos.x, y = start.m[i].pos.y - start.m[BR_RIDER].pos.y;
+    const double px = now[0] + cos(now[2]) * x - sin(now[2]) * y, py = now[1] + sin(now[2]) * x + cos(now[2]) * y;
+    const double qx = before[0] + cos(before[2]) * x - sin(before[2]) * y, qy = before[1] + sin(before[2]) * x + cos(before[2]) * y;
+    mass[i].pos = (br_vec){(float)px, (float)py};
+    mass[i].vel = (br_vec){(float)((px - qx) * BR_TICKS_PER_SECOND), (float)((py - qy) * BR_TICKS_PER_SECOND)};
+    if (i == BR_RIDER) continue;
+    /* the wheels roll the way they go */
+    const double along = (px - qx) * cos(now[2]) + (py - qy) * sin(now[2]);
+    mass[i].angle = (float)remainder(mass[i].angle - along / 0.1 * 57.29577951308232, 360.0);
+    mass[i].spin = 0.f;
+  }
+}
+
+static void world_step_playback(ft_game *game, ft_world *w, const void *inputs, const ft_player_playback *playback, uint32_t player_count) {
+  const ft_recording *r = playback && player_count > 0 ? playback[0].recording : NULL;
+  if (!r || !w || !w->level) {
+    world_step(game, w, inputs, player_count);
+    return;
+  }
+  w->tilt_deg = 0.f;
+  w->held = 0;
+  w->tick++;
+  replay_place(w, r, playback[0].tick);
+  camera_tick(w);
+  if (playback[0].tick >= r->replay.last_tick && w->finish_tick < 0) {
+    w->bike.finished = true;
+    w->finish_tick = w->tick;
+  }
+}
+
+static void world_place_playback(ft_game *game, ft_world *w, const ft_player_playback *playback, uint32_t player_count) {
+  (void)game;
+  if (!w || !w->level || !playback || player_count == 0 || !playback[0].recording) return;
+  replay_place(w, playback[0].recording, playback[0].tick);
+  camera_target(w, &w->cam);
+}
+
+static void recording_request(ft_game *game) {
+  (void)game;
+  br_replay_open();
 }
 
 static int32_t world_tick(ft_game *game, const ft_world *w) {
@@ -4766,6 +4888,24 @@ static const char *world_name(int world) {
 
 static void splash_tracks(const ft_engine_api *engine);
 
+/* Names a multiplayer run's level and bike, and finds them among the imported ones. */
+static bool replay_describe(br_replay_target *t, char *level_id, size_t size) {
+  static char level_name[96], bike_name[96];
+  const char *world = world_name(t->world);
+  if (world) snprintf(level_name, sizeof(level_name), "%s - Level %d", world, t->level);
+  else snprintf(level_name, sizeof(level_name), "World %d - Level %d", t->world, t->level);
+  const int32_t bike = bike_vanilla_index(t->bike);
+  if (bike >= 0) snprintf(bike_name, sizeof(bike_name), "%s", br_bike_get(bike)->name);
+  else snprintf(bike_name, sizeof(bike_name), "Bike %d", t->bike);
+  t->level_name = level_name;
+  t->bike_name = bike_name;
+  t->bike_code = bike >= 0 ? bike_code(bike) : 0;
+  snprintf(level_id, size, BR_ID_PREFIX "w%d_l%d", t->world, t->level - 1);
+  bool there = false;
+  for (int i = 0; i < g_index_count && !there; ++i) there = g_index[i].world == t->world && g_index[i].level == t->level - 1;
+  return there && bike >= 0;
+}
+
 static void splash(const ft_engine_api *engine, void **context, const ft_ui_frame *frame) {
   (void)context;
   if (!engine || !frame) return;
@@ -4807,9 +4947,20 @@ static void splash(const ft_engine_api *engine, void **context, const ft_ui_fram
   if (g_import.state != IMPORT_IDLE) import_status();
   igSpacing();
 
-  if (igButton("Open blank level", (ImVec2_c){0.f, 0.f})) engine->request_level(BR_BLANK_ID);
+  if (igButton("Open blank level", (ImVec2_c){0.f, 0.f})) {
+    br_replay_forget();
+    engine->request_level(BR_BLANK_ID);
+  }
   if (igIsItemHovered(0)) igSetTooltip("A long flat floor and nothing else, the bike starting on it.");
+  igSameLine(0.f, 8.f);
+  static bool searching;
+  if (igButton("Search maps with MP link", (ImVec2_c){0.f, 0.f})) searching = true;
+  if (igIsItemHovered(0)) igSetTooltip("The maps and bikes a player has multiplayer replays of.");
   igSpacing();
+  if (searching) {
+    searching = br_replay_maps(engine, replay_describe, g_level_opens);
+    return;
+  }
 
   /* The game's own tracks, and user created levels (UCLs) from a level server. */
   if (igBeginTabBar("br_start_tabs", 0)) {
@@ -4934,6 +5085,7 @@ static void splash_tracks(const ft_engine_api *engine) {
       if (dot) *dot = '\0';
       char id[64];
       snprintf(id, sizeof(id), BR_ID_PREFIX "%s", stem);
+      br_replay_forget();
       engine->request_level(id);
     }
     const bool hovered = igIsItemHovered(0);
@@ -4956,6 +5108,20 @@ static void splash_tracks(const ft_engine_api *engine) {
   igEndChild();
 }
 
+/* The Replay window looks for the open level and the selected track's bike. */
+static void replay_ui(ft_game *game, const ft_ui_frame *frame) {
+  if (!game->current_level) return;
+  const int32_t bike = track_bike(game, frame->state.selected_player >= 0 ? frame->state.selected_player : 0);
+  const ft_level *level = game->current_level;
+  br_replay_ui(game->engine, &(br_replay_target){.world = level->world,
+                                                 .level = level->level + 1,
+                                                 .bike = bike_is_custom(bike) || bike_is_modded(bike) ? -1 : br_bike_get(bike)->game_type,
+                                                 .bike_code = bike_code(bike),
+                                                 .level_name = level->name,
+                                                 .bike_name = br_bike_get(bike)->name},
+               g_level_opens);
+}
+
 static void ui(ft_game *game, const ft_ui_frame *frame) {
   if (!game || !frame) return;
   if (frame->slot == FT_UI_PANELS) {
@@ -4963,6 +5129,7 @@ static void ui(ft_game *game, const ft_ui_frame *frame) {
     ability_lane_update(game, frame);
     player_panel(game, frame);
     bike_mismatch_ui(game);
+    replay_ui(game, frame);
     return;
   }
   if (frame->slot == FT_UI_STATUS_BAR) {
@@ -5166,7 +5333,7 @@ static const ft_game_module kModule = {
 
     .constraints = {.struct_size = sizeof(ft_game_constraints),
                     .caps = FT_CAP_WORLD_SERIALIZE | FT_CAP_LEVEL_FROM_MEMORY | FT_CAP_TIMELINE_EVENTS | FT_CAP_RENDERS_LEVEL | FT_CAP_HEADLESS |
-                            FT_CAP_EXPORTERS | FT_CAP_HOSTS_STARTING_STATE | FT_CAP_SAVESTATES,
+                            FT_CAP_EXPORTERS | FT_CAP_HOSTS_STARTING_STATE | FT_CAP_SAVESTATES | FT_CAP_RECORDINGS,
                     .min_players = 1,
                     .max_players = 1,
                     .ticks_per_second = BR_TICKS_PER_SECOND,
@@ -5177,7 +5344,9 @@ static const ft_game_module kModule = {
                     .camera_modes = kCameraModes,
                     .camera_mode_count = CAM_COUNT,
                     .level_extension = "brtrack",
-                    .level_filter_name = "Bike Race track"},
+                    .level_filter_name = "Bike Race track",
+                    .recording_extension = "brreplay",
+                    .recording_filter_name = "Replay"},
 
     .input_schema = &kInputSchema,
     .entity_classes = kEntityClasses,
@@ -5226,6 +5395,17 @@ static const ft_game_module kModule = {
     .panel_count = 1,
     .collect_events = collect_events,
     .project_file_name = project_file_name,
+
+    .recording_open = recording_open,
+    .recording_destroy = recording_destroy,
+    .recording_info = recording_info,
+    .recording_player = recording_player,
+    .recording_level_matches = recording_level_matches,
+    .recording_tick_flags = recording_tick_flags,
+    .recording_input = recording_input,
+    .world_step_playback = world_step_playback,
+    .world_place_playback = world_place_playback,
+    .recording_request = recording_request,
 
     .exporter_count = exporter_count,
     .exporter_desc = exporter_desc,

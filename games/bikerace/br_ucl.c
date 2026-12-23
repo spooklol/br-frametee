@@ -477,7 +477,7 @@ THREAD_FN(open_thread) {
 /* ---- share codes ------------------------------------------------------------------- */
 
 /* MD5 (RFC 1321), for the game's code -> id rule below. */
-static void md5(const uint8_t *msg, size_t len, uint8_t out[16]) {
+void br_md5(const uint8_t *msg, size_t len, uint8_t out[16]) {
   static const uint32_t k[64] = {
       0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
       0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
@@ -534,7 +534,7 @@ static void ucl_code_to_id(const char *code, char out[33]) {
   char text[64];
   const int n = snprintf(text, sizeof(text), "b869d9e6889f728cb9f5%s", code);
   uint8_t digest[16];
-  md5((const uint8_t *)text, n > 0 ? (size_t)n : 0, digest);
+  br_md5((const uint8_t *)text, n > 0 ? (size_t)n : 0, digest);
   for (int i = 0; i < 16; ++i) snprintf(out + 2 * i, 3, "%02X", digest[i]);
 }
 

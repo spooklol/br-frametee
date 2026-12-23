@@ -181,6 +181,8 @@ bool gh_world_deserialize(game_host_t *host, ft_world *world, const void *data, 
 // Recordings. gh_recording_open may be called from a worker thread; the host
 // must keep the game active until it returns.
 bool game_has_recordings(const game_host_t *host);
+// Asks the game to import a recording its own way; false when it reads them from files.
+bool gh_recording_request(game_host_t *host);
 ft_recording *gh_recording_open(game_host_t *host, const void *data, size_t size, const char *name,
                                 bool (*progress)(void *user, float fraction), void *progress_user, char *error, size_t error_size);
 void gh_recording_destroy(game_host_t *host, ft_recording *recording);

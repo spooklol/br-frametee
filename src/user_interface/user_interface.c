@@ -766,9 +766,11 @@ void render_player_manager(ui_handler_t *ui) {
     if (recording_import_available(ui)) {
       igSameLine(0, 5.0f * dpi_scale);
       igBeginDisabled(!ui->gfx_handler->level);
-      if (igButton(ICON_FA_FILE_IMPORT " Demo", (ImVec2){0, 0})) recording_import_begin(ui, false);
-      igEndDisabled();
       const char *kind = host->module->constraints.recording_filter_name;
+      char import_label[64];
+      snprintf(import_label, sizeof(import_label), ICON_FA_FILE_IMPORT " %s", host->module->recording_request && kind ? kind : "Demo");
+      if (igButton(import_label, (ImVec2){0, 0}) && !gh_recording_request(host)) recording_import_begin(ui, false);
+      igEndDisabled();
       if (igIsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) igSetTooltip("Import a %s as a new group", kind ? kind : "recording");
     }
     if (ts->group_count > 1) {
@@ -2214,7 +2216,8 @@ static void render_splash_screen(ui_handler_t *ui) {
         }
       }
 
-      if (ui->splash_stage == SPLASH_STAGE_START && level_game && (level_game->constraints.caps & FT_CAP_RECORDINGS)) {
+      if (ui->splash_stage == SPLASH_STAGE_START && level_game && (level_game->constraints.caps & FT_CAP_RECORDINGS) &&
+          !level_game->recording_request) {
         const char *kind = level_game->constraints.recording_filter_name ? level_game->constraints.recording_filter_name : "Recording";
         char recording_label[64];
         snprintf(recording_label, sizeof(recording_label), ICON_FA_FILM "  Load %s", kind);

@@ -1,0 +1,1454 @@
+/* Replays from Bike Race's multiplayer (see br_replay.h).
+ *
+ * The way to a replay is the game's own (com.amazon.aws.tvmclient, Ib/a, Wb/b):
+ *   1. a short link is expanded by the site it belongs to, a full one already names the player id;
+ *   2. an anonymous device id gets temporary read credentials from the game's token service;
+ *   3. the player's row lists their opponents ("ops"), and a match's key is made of both ids;
+ *   4. the matches are read without their ghosts, and the ghost of the chosen run on its own.
+ * All of it runs on a background thread; the window only watches. */
+#include "br_replay.h"
+#include "br_ucl.h"
+
+#include <cimgui.h>
+#include <curl/curl.h>
+#include <frametee/icons.h>
+
+#include <ctype.h>
+#include <math.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#ifdef _WIN32
+#include <process.h>
+#include <windows.h>
+#else
+#include <pthread.h>
+#include <unistd.h>
+#endif
+
+/* stb's inflate (the implementation is private to this file, as in br_import.c) */
+#define STB_IMAGE_STATIC
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_PNG
+#define STBI_NO_STDIO
+#define STBI_NO_HDR
+#define STBI_NO_LINEAR
+#include "stb_image.h"
+
+/* (a test build points these at a local server) */
+#ifndef BR_REPLAY_TOKEN_URL
+#define BR_REPLAY_TOKEN_URL "https://bikeracetvm.topfreegames.com"
+#define BR_REPLAY_STORE_URL "https://dynamodb.us-east-1.amazonaws.com/"
+#define BR_REPLAY_GAME_LINKS "https://www.bikerace.me"
+#define BR_REPLAY_PLUS_LINKS "https://me.breaddevv.com"
+#endif
+#define USERS_TABLE "bikerace_users_prod"
+#define MATCHES_TABLE "bikerace_game_sessions_prod"
+
+#define MAX_DOWNLOAD (32u << 20)
+#define MAX_GHOST_TEXT (4u << 20) /* a ghost's samples, unpacked */
+#define MAX_SAMPLES 36000         /* an hour */
+#define MATCHES_PER_READ 30       /* as the game asks for them */
+#define MAX_MATCHES 6000
+#define ID_MAX 80
+
+/* ---- the recording -------------------------------------------------------------- */
+
+void br_replay_free(br_replay *r) {
+  free(r->sample);
+  memset(r, 0, sizeof(*r));
+}
+
+/* The next line of [*p, end), without its line break; false at the end. */
+static bool next_line(const char **p, const char *end, char *out, size_t size) {
+  if (*p >= end) return false;
+  const char *nl = (const char *)memchr(*p, '\n', (size_t)(end - *p));
+  const char *stop = nl ? nl : end;
+  size_t n = (size_t)(stop - *p);
+  if (n >= size) n = size - 1;
+  memcpy(out, *p, n);
+  while (n && out[n - 1] == '\r') --n;
+  out[n] = 0;
+  *p = nl ? nl + 1 : end;
+  return true;
+}
+
+static double sample_step(const double a[3], const double b[3]) {
+  return fabs(a[0] - b[0]) + fabs(a[1] - b[1]) + fabs(a[2] - b[2]);
+}
+
+bool br_replay_parse(br_replay *out, const void *data, size_t size, char *error, size_t error_size) {
+  memset(out, 0, sizeof(*out));
+  const char *p = (const char *)data, *end = p + size;
+  char line[256];
+  int count = 0;
+  if (!data || !next_line(&p, end, line, sizeof(line)) || strcmp(line, "brreplay 1") != 0) {
+    snprintf(error, error_size, "not a Bike Race replay");
+    return false;
+  }
+  while (count == 0 && next_line(&p, end, line, sizeof(line))) {
+    if (strncmp(line, "player ", 7) == 0) snprintf(out->player, sizeof(out->player), "%.63s", line + 7);
+    else if (strncmp(line, "world ", 6) == 0) out->world = atoi(line + 6);
+    else if (strncmp(line, "level ", 6) == 0) out->level = atoi(line + 6);
+    else if (strncmp(line, "bike ", 5) == 0) out->bike = atoi(line + 5);
+    else if (strncmp(line, "time ", 5) == 0) out->time = strtof(line + 5, NULL);
+    else if (strncmp(line, "samples ", 8) == 0 && (count = atoi(line + 8)) <= 0) break;
+  }
+  if (count < 2 || count > MAX_SAMPLES || !(out->time > 0.f) || out->time > MAX_SAMPLES / 10.f) {
+    snprintf(error, error_size, "the replay is empty or damaged");
+    return false;
+  }
+  out->sample = malloc((size_t)count * sizeof(*out->sample));
+  if (!out->sample) {
+    snprintf(error, error_size, "out of memory");
+    return false;
+  }
+  int n = 0;
+  while (n < count && next_line(&p, end, line, sizeof(line))) {
+    long long v[3];
+    if (sscanf(line, "%lld %lld %lld", &v[0], &v[1], &v[2]) != 3) break;
+    for (int i = 0; i < 3; ++i) out->sample[n][i] = (double)v[i] / 100.0;
+    /* the angle comes wrapped to +-pi: keep it continuous, so a flip does not spin back */
+    if (n) {
+      const double before = out->sample[n - 1][2];
+      out->sample[n][2] = before + remainder(out->sample[n][2] - before, 6.283185307179586);
+    }
+    ++n;
+  }
+  if (n != count) {
+    snprintf(error, error_size, "the replay is cut short");
+    br_replay_free(out);
+    return false;
+  }
+  /* The game's rule for the end (qb.x): the sample after the last whole tenth is where the finish was
+   * crossed, when it follows on from the ones before; anything later is left out. */
+  const int whole = (int)(out->time * 10.f);
+  if (whole + 1 < n) {
+    n = whole + 1;
+    if (whole > 3) {
+      double run = 0.0;
+      for (int i = 0; i < 3; ++i) run += sample_step(out->sample[whole - i], out->sample[whole - i - 1]);
+      if (sample_step(out->sample[whole + 1], out->sample[whole]) <= run) n = whole + 2;
+    }
+  }
+  out->count = n;
+  /* the race clock starts with the first physics step, so a time t ends on tick 60 t + 1 */
+  out->last_tick = (int32_t)lround((double)out->time * 60.0) + 1;
+  return true;
+}
+
+/* The tick sample k was taken on: every sixth, but the finish's own for the one that marks it. */
+static double sample_tick(const br_replay *r, int k) {
+  const double tick = 6.0 * k, finish = (double)r->time * 60.0 + 1.0;
+  return tick > finish ? finish : tick;
+}
+
+void br_replay_pose(const br_replay *r, double tick, double out[3]) {
+  const int last = r->count - 1;
+  if (tick <= 0.0 || last < 1 || tick >= sample_tick(r, last)) {
+    memcpy(out, r->sample[tick <= 0.0 || last < 1 ? 0 : last], sizeof(r->sample[0]));
+    return;
+  }
+  int k = (int)(tick / 6.0);
+  if (k > last - 1) k = last - 1;
+  const double t0 = sample_tick(r, k), t1 = sample_tick(r, k + 1), h = t1 - t0;
+  if (h <= 0.0) {
+    memcpy(out, r->sample[k + 1], sizeof(r->sample[0]));
+    return;
+  }
+  /* A cubic through the samples, its slope at each the one between that sample's neighbours. */
+  const int a = k > 0 ? k - 1 : k, d = k + 2 <= last ? k + 2 : k + 1;
+  const double u = (tick - t0) / h, u2 = u * u, u3 = u2 * u;
+  const double ta = sample_tick(r, a), td = sample_tick(r, d);
+  for (int i = 0; i < 3; ++i) {
+    const double p0 = r->sample[k][i], p1 = r->sample[k + 1][i];
+    const double m0 = (p1 - r->sample[a][i]) / (t1 - ta) * h, m1 = (r->sample[d][i] - p0) / (td - t0) * h;
+    out[i] = (2 * u3 - 3 * u2 + 1) * p0 + (u3 - 2 * u2 + u) * m0 + (-2 * u3 + 3 * u2) * p1 + (u3 - u2) * m1;
+  }
+}
+
+/* ---- a growing text ---------------------------------------------------------------- */
+
+typedef struct text {
+  char *data;
+  size_t size, room;
+  bool failed;
+} text;
+
+static void text_add(text *t, const void *data, size_t n) {
+  if (t->failed) return;
+  if (t->size + n + 1 > t->room) {
+    const size_t room = (t->size + n + 1) * 2;
+    char *grown = room > 2u * MAX_DOWNLOAD ? NULL : (char *)realloc(t->data, room);
+    if (!grown) {
+      t->failed = true;
+      return;
+    }
+    t->data = grown;
+    t->room = room;
+  }
+  memcpy(t->data + t->size, data, n);
+  t->size += n;
+  t->data[t->size] = 0;
+}
+
+static void text_str(text *t, const char *s) { text_add(t, s, strlen(s)); }
+
+static void text_free(text *t) {
+  free(t->data);
+  memset(t, 0, sizeof(*t));
+}
+
+/* ---- JSON, as much as the store's answers need ----------------------------------------- */
+
+static const char *js_space(const char *p) {
+  while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+  return p;
+}
+
+/* Past the string at p (its opening quote), or NULL. */
+static const char *js_skip_string(const char *p) {
+  for (++p; *p; ++p) {
+    if (*p == '"') return p + 1;
+    if (*p == '\\' && !*++p) return NULL;
+  }
+  return NULL;
+}
+
+/* Past the value at p, or NULL. */
+static const char *js_skip(const char *p) {
+  p = js_space(p);
+  if (*p == '"') return js_skip_string(p);
+  if (*p == '{' || *p == '[') {
+    int depth = 0;
+    while (*p) {
+      if (*p == '"') {
+        p = js_skip_string(p);
+        if (!p) return NULL;
+        continue;
+      }
+      if (*p == '{' || *p == '[') ++depth;
+      if ((*p == '}' || *p == ']') && --depth == 0) return p + 1;
+      ++p;
+    }
+    return NULL;
+  }
+  const char *start = p;
+  while (*p && *p != ',' && *p != '}' && *p != ']' && !isspace((unsigned char)*p)) ++p;
+  return p > start ? p : NULL;
+}
+
+/* The value of `key` in the object at p, or NULL. */
+static const char *js_get(const char *p, const char *key) {
+  if (!p) return NULL;
+  p = js_space(p);
+  if (*p != '{') return NULL;
+  const size_t n = strlen(key);
+  p = js_space(p + 1);
+  while (*p == '"') {
+    const char *name = p + 1, *after = js_skip_string(p);
+    if (!after) return NULL;
+    const bool match = (size_t)(after - 1 - name) == n && memcmp(name, key, n) == 0;
+    p = js_space(after);
+    if (*p != ':') return NULL;
+    p = js_space(p + 1);
+    if (match) return p;
+    p = js_skip(p);
+    if (!p) return NULL;
+    p = js_space(p);
+    if (*p == ',') p = js_space(p + 1);
+  }
+  return NULL;
+}
+
+/* The first element of the array at p, and the one after an element; NULL when there is none. */
+static const char *js_first(const char *p) {
+  if (!p || *(p = js_space(p)) != '[') return NULL;
+  p = js_space(p + 1);
+  return *p == ']' || !*p ? NULL : p;
+}
+static const char *js_next(const char *p) {
+  p = js_skip(p);
+  if (!p || *(p = js_space(p)) != ',') return NULL;
+  return js_space(p + 1);
+}
+
+static int hex_digit(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  c = (char)tolower((unsigned char)c);
+  return c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+}
+
+/* The next character of the string p is inside of, as a code point (UTF-16 halves on their own);
+ * -1 at the closing quote or a broken string. */
+static long js_char(const char **pp) {
+  const unsigned char *p = (const unsigned char *)*pp;
+  long c = *p;
+  if (c == 0 || c == '"') return -1;
+  ++p;
+  if (c == '\\') {
+    c = *p;
+    if (!c) return -1;
+    ++p;
+    if (c == 'n') c = '\n';
+    else if (c == 't') c = '\t';
+    else if (c == 'r') c = '\r';
+    else if (c == 'b') c = '\b';
+    else if (c == 'f') c = '\f';
+    else if (c == 'u') {
+      c = 0;
+      for (int i = 0; i < 4; ++i, ++p) {
+        const int d = hex_digit((char)*p);
+        if (d < 0) return -1;
+        c = c * 16 + d;
+      }
+    }
+  } else if (c >= 0xC0) {
+    const int more = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : 1;
+    c &= 0x3F >> more;
+    for (int i = 0; i < more && (*p & 0xC0) == 0x80; ++i) c = c << 6 | (*p++ & 0x3F);
+  }
+  *pp = (const char *)p;
+  return c;
+}
+
+/* The string at p as UTF-8 text on one line, cut to fit. */
+static bool js_text(const char *p, char *out, size_t size) {
+  size_t n = 0;
+  out[0] = 0;
+  if (!p || *(p = js_space(p)) != '"') return false;
+  ++p;
+  for (long c; (c = js_char(&p)) >= 0;) {
+    if (c >= 0xD800 && c < 0xDC00 && p[0] == '\\' && p[1] == 'u') {
+      const char *q = p;
+      const long low = js_char(&q);
+      if (low >= 0xDC00 && low < 0xE000) {
+        c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00);
+        p = q;
+      }
+    }
+    if (c < 0x20) c = ' ';
+    if (c >= 0xD800 && c < 0xE000) c = '?';
+    char b[4];
+    size_t len;
+    if (c < 0x80) b[0] = (char)c, len = 1;
+    else if (c < 0x800) b[0] = (char)(0xC0 | c >> 6), b[1] = (char)(0x80 | (c & 0x3F)), len = 2;
+    else if (c < 0x10000)
+      b[0] = (char)(0xE0 | c >> 12), b[1] = (char)(0x80 | (c >> 6 & 0x3F)), b[2] = (char)(0x80 | (c & 0x3F)), len = 3;
+    else
+      b[0] = (char)(0xF0 | (c >> 18 & 7)), b[1] = (char)(0x80 | (c >> 12 & 0x3F)), b[2] = (char)(0x80 | (c >> 6 & 0x3F)),
+      b[3] = (char)(0x80 | (c & 0x3F)), len = 4;
+    if (n + len >= size) break;
+    memcpy(out + n, b, len);
+    n += len;
+  }
+  out[n] = 0;
+  return true;
+}
+
+/* The string at p as bytes, one per character: the game keeps gzip data as Latin-1 text. */
+static uint8_t *js_bytes(const char *p, size_t *size) {
+  if (!p || *(p = js_space(p)) != '"') return NULL;
+  const char *after = js_skip_string(p);
+  uint8_t *out = after ? (uint8_t *)malloc((size_t)(after - p)) : NULL;
+  if (!out) return NULL;
+  size_t n = 0;
+  ++p;
+  for (long c; (c = js_char(&p)) >= 0;) {
+    if (c > 0xFF) {
+      free(out);
+      return NULL;
+    }
+    out[n++] = (uint8_t)c;
+  }
+  *size = n;
+  return out;
+}
+
+/* A stored attribute: {"<name>": {"<type>": value}}. */
+static const char *attribute(const char *item, const char *name, const char *type) { return js_get(js_get(item, name), type); }
+
+static bool attribute_text(const char *item, const char *name, char *out, size_t size) {
+  out[0] = 0;
+  return js_text(attribute(item, name, "S"), out, size);
+}
+
+static int attribute_int(const char *item, const char *name) {
+  char v[32];
+  return attribute_text(item, name, v, sizeof(v)) && v[0] ? atoi(v) : -1;
+}
+
+/* ---- the token service's cryptography ----------------------------------------------------- */
+
+typedef struct sha256 {
+  uint32_t h[8];
+  uint8_t block[64];
+  size_t fill;
+  uint64_t total;
+} sha256;
+
+static uint32_t ror(uint32_t x, int n) { return x >> n | x << (32 - n); }
+
+static void sha256_block(sha256 *s, const uint8_t *p) {
+  static const uint32_t k[64] = {
+      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be,
+      0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa,
+      0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85,
+      0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
+      0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f,
+      0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+  uint32_t w[64], v[8];
+  for (int i = 0; i < 16; ++i) w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 | (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
+  for (int i = 16; i < 64; ++i)
+    w[i] = w[i - 16] + (ror(w[i - 15], 7) ^ ror(w[i - 15], 18) ^ w[i - 15] >> 3) + w[i - 7] + (ror(w[i - 2], 17) ^ ror(w[i - 2], 19) ^ w[i - 2] >> 10);
+  memcpy(v, s->h, sizeof(v));
+  for (int i = 0; i < 64; ++i) {
+    const uint32_t a = v[7] + (ror(v[4], 6) ^ ror(v[4], 11) ^ ror(v[4], 25)) + ((v[4] & v[5]) ^ (~v[4] & v[6])) + k[i] + w[i];
+    const uint32_t b = (ror(v[0], 2) ^ ror(v[0], 13) ^ ror(v[0], 22)) + ((v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]));
+    memmove(v + 1, v, 7 * sizeof(v[0]));
+    v[4] += a;
+    v[0] = a + b;
+  }
+  for (int i = 0; i < 8; ++i) s->h[i] += v[i];
+}
+
+static void sha256_start(sha256 *s) {
+  static const uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+  memset(s, 0, sizeof(*s));
+  memcpy(s->h, h, sizeof(h));
+}
+
+static void sha256_add(sha256 *s, const void *data, size_t n) {
+  const uint8_t *p = (const uint8_t *)data;
+  s->total += n;
+  while (n--) {
+    s->block[s->fill++] = *p++;
+    if (s->fill == 64) {
+      sha256_block(s, s->block);
+      s->fill = 0;
+    }
+  }
+}
+
+static void sha256_end(sha256 *s, uint8_t out[32]) {
+  const uint64_t bits = s->total * 8;
+  uint8_t tail[72] = {0x80};
+  const size_t pad = (s->fill < 56 ? 56 : 120) - s->fill;
+  for (int i = 0; i < 8; ++i) tail[pad + (size_t)i] = (uint8_t)(bits >> (56 - 8 * i));
+  sha256_add(s, tail, pad + 8);
+  for (int i = 0; i < 32; ++i) out[i] = (uint8_t)(s->h[i / 4] >> (24 - 8 * (i % 4)));
+}
+
+static void hmac_sha256(const char *key, const char *message, uint8_t out[32]) {
+  uint8_t in[64] = {0}, over[64];
+  const size_t n = strlen(key);
+  memcpy(in, key, n < 64 ? n : 64); /* (the service's keys are 32 characters) */
+  for (int i = 0; i < 64; ++i) over[i] = in[i] ^ 0x5c, in[i] ^= 0x36;
+  sha256 s;
+  sha256_start(&s);
+  sha256_add(&s, in, 64);
+  sha256_add(&s, message, strlen(message));
+  sha256_end(&s, out);
+  sha256_start(&s);
+  sha256_add(&s, over, 64);
+  sha256_add(&s, out, 32);
+  sha256_end(&s, out);
+}
+
+static uint8_t gf_mul(uint8_t a, uint8_t b) {
+  uint8_t r = 0;
+  for (; b; b >>= 1, a = (uint8_t)(a << 1 ^ (a & 0x80 ? 0x1b : 0)))
+    if (b & 1) r ^= a;
+  return r;
+}
+
+/* AES-128 CBC with PKCS#5 padding, in place; the plain size, or 0 when it does not decrypt. */
+static size_t aes128_cbc_decrypt(const uint8_t key[16], const uint8_t iv[16], uint8_t *data, size_t size) {
+  if (size == 0 || size % 16) return 0;
+  uint8_t box[256], inverse[256];
+  for (int x = 0; x < 256; ++x) {
+    uint8_t v = 0;
+    if (x) { /* x^254 is its inverse in the field */
+      v = 1;
+      for (int i = 0; i < 254; ++i) v = gf_mul(v, (uint8_t)x);
+    }
+    uint8_t s = 0x63;
+    for (int i = 0; i < 5; ++i) s ^= (uint8_t)(v << i | v >> (8 - i));
+    box[x] = s;
+    inverse[s] = (uint8_t)x;
+  }
+  uint8_t round[176];
+  memcpy(round, key, 16);
+  uint8_t rcon = 1;
+  for (int i = 16; i < 176; i += 4) {
+    uint8_t t[4];
+    memcpy(t, round + i - 4, 4);
+    if (i % 16 == 0) {
+      const uint8_t first = t[0];
+      t[0] = box[t[1]] ^ rcon, t[1] = box[t[2]], t[2] = box[t[3]], t[3] = box[first];
+      rcon = gf_mul(rcon, 2);
+    }
+    for (int j = 0; j < 4; ++j) round[i + j] = round[i + j - 16] ^ t[j];
+  }
+  uint8_t before[16];
+  memcpy(before, iv, 16);
+  for (size_t off = 0; off < size; off += 16) {
+    uint8_t s[16], cipher[16];
+    memcpy(cipher, data + off, 16);
+    for (int i = 0; i < 16; ++i) s[i] = cipher[i] ^ round[160 + i];
+    for (int r = 9; r >= 0; --r) {
+      uint8_t t[16];
+      for (int c = 0; c < 4; ++c)
+        for (int row = 0; row < 4; ++row) t[(c + row) % 4 * 4 + row] = inverse[s[c * 4 + row]];
+      for (int i = 0; i < 16; ++i) s[i] = t[i] ^ round[r * 16 + i];
+      if (r == 0) break;
+      for (int c = 0; c < 4; ++c) {
+        uint8_t m[4];
+        memcpy(m, s + c * 4, 4);
+        for (int row = 0; row < 4; ++row)
+          s[c * 4 + row] = gf_mul(m[row], 14) ^ gf_mul(m[(row + 1) % 4], 11) ^ gf_mul(m[(row + 2) % 4], 13) ^ gf_mul(m[(row + 3) % 4], 9);
+      }
+    }
+    for (int i = 0; i < 16; ++i) data[off + (size_t)i] = s[i] ^ before[i];
+    memcpy(before, cipher, 16);
+  }
+  const uint8_t pad = data[size - 1];
+  if (pad < 1 || pad > 16) return 0;
+  for (size_t i = size - pad; i < size; ++i)
+    if (data[i] != pad) return 0;
+  return size - pad;
+}
+
+static const char kBase64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static void base64_encode(const uint8_t *in, size_t n, char *out) {
+  for (size_t i = 0; i < n; i += 3) {
+    const uint32_t v = (uint32_t)in[i] << 16 | (i + 1 < n ? (uint32_t)in[i + 1] << 8 : 0) | (i + 2 < n ? in[i + 2] : 0u);
+    *out++ = kBase64[v >> 18];
+    *out++ = kBase64[v >> 12 & 63];
+    *out++ = i + 1 < n ? kBase64[v >> 6 & 63] : '=';
+    *out++ = i + 2 < n ? kBase64[v & 63] : '=';
+  }
+  *out = 0;
+}
+
+/* In place; the decoded size, stopping at the first byte that is not base64. */
+static size_t base64_decode(uint8_t *data, size_t n) {
+  size_t out = 0;
+  uint32_t v = 0;
+  int bits = 0;
+  for (size_t i = 0; i < n; ++i) {
+    if (isspace(data[i])) continue;
+    const char *at = data[i] ? strchr(kBase64, data[i]) : NULL;
+    if (!at) break;
+    v = v << 6 | (uint32_t)(at - kBase64);
+    bits += 6;
+    if (bits >= 8) data[out++] = (uint8_t)(v >> (bits -= 8));
+  }
+  return out;
+}
+
+/* ---- the search ------------------------------------------------------------------------- */
+
+enum { JOB_RUNNING, JOB_DONE, JOB_ABANDONED };
+enum { STAGE_LINK, STAGE_CONNECT, STAGE_MATCHES, STAGE_GHOST };
+
+/* What a job does: find and download one run, list every run of the player, or download a listed one. */
+enum { JOB_FIND, JOB_LIST, JOB_FETCH };
+#define RUN_CANDIDATES 4
+
+/* A ride that counts, and where its ghost is. */
+typedef struct candidate {
+  char match[2 * ID_MAX + 2];
+  char ghost[8]; /* the attribute that holds it */
+  char player[64];
+  float time;
+} candidate;
+
+/* The player's runs on a level with a bike: more than the fastest, as its ghost may be missing. */
+typedef struct run {
+  int world, level, bike;
+  candidate best[RUN_CANDIDATES]; /* fastest first */
+  int count;
+} run;
+
+typedef struct job {
+  int kind;
+  atomic_int state;
+  atomic_int stage, matches; /* for the window */
+  char link[2048];
+  char player[64]; /* the link's name for them */
+  run run;         /* the level and bike wanted, and what was found of them */
+  int64_t bike_code;
+  bool other_bike, unfinished; /* what else there was on the level, to say so */
+  char level_name[96], bike_name[96];
+  char device_file[1024];
+  CURL *curl;
+  /* the result, once JOB_DONE */
+  bool ok;
+  char message[320];
+  char name[128];
+  text recording;
+  run *runs; /* JOB_LIST */
+  int run_count, run_room;
+} job;
+
+/* Temporary credentials; only the search thread touches them, and only one search runs at a time. */
+static struct {
+  char access[256], secret[256], session[4096];
+  double expires; /* seconds since 1970 */
+} g_token;
+static atomic_flag g_searching = ATOMIC_FLAG_INIT; /* an abandoned search may still be winding down */
+
+static bool stopped(const job *j) { return atomic_load(&j->state) == JOB_ABANDONED; }
+
+static bool fail(job *j, const char *message) {
+  snprintf(j->message, sizeof(j->message), "%s", message);
+  return false;
+}
+
+static size_t receive(void *data, size_t size, size_t n, void *user) {
+  text *t = (text *)user;
+  if (t->size + size * n > MAX_DOWNLOAD) return 0;
+  text_add(t, data, size * n);
+  return t->failed ? 0 : size * n;
+}
+
+static int transfer_progress(void *user, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t d) {
+  (void)a, (void)b, (void)c, (void)d;
+  return stopped((const job *)user);
+}
+
+/* One request on the job's connection. Returns the HTTP status, 0 with j->message when none came. */
+static long request(job *j, const char *url, const char *target, const char *body, text *out) {
+  CURL *c = j->curl;
+  curl_easy_reset(c);
+  char why[CURL_ERROR_SIZE] = {0};
+  struct curl_slist *headers = NULL;
+  curl_easy_setopt(c, CURLOPT_URL, url);
+  curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, strncmp(url, "http:", 5) == 0 ? "http" : "https");
+  curl_easy_setopt(c, CURLOPT_ERRORBUFFER, why);
+  curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, receive);
+  curl_easy_setopt(c, CURLOPT_WRITEDATA, out);
+  curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+  curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, transfer_progress);
+  curl_easy_setopt(c, CURLOPT_XFERINFODATA, j);
+  curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+  curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
+  curl_easy_setopt(c, CURLOPT_TIMEOUT, 40L);
+  curl_easy_setopt(c, CURLOPT_USERAGENT, "frametee-bikerace/1.0");
+  if (target) { /* a read from the match store, signed with the temporary credentials */
+    char line[4200];
+    headers = curl_slist_append(headers, "Content-Type: application/x-amz-json-1.0");
+    snprintf(line, sizeof(line), "X-Amz-Target: DynamoDB_20120810.%s", target);
+    headers = curl_slist_append(headers, line);
+    snprintf(line, sizeof(line), "X-Amz-Security-Token: %s", g_token.session);
+    headers = curl_slist_append(headers, line);
+    curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(c, CURLOPT_AWS_SIGV4, "aws:amz:us-east-1:dynamodb");
+    curl_easy_setopt(c, CURLOPT_USERNAME, g_token.access);
+    curl_easy_setopt(c, CURLOPT_PASSWORD, g_token.secret);
+    curl_easy_setopt(c, CURLOPT_POSTFIELDS, body);
+    curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, (long)strlen(body));
+  }
+  const CURLcode res = curl_easy_perform(c);
+  curl_slist_free_all(headers);
+  long status = 0;
+  if (res == CURLE_OK) curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+  else snprintf(j->message, sizeof(j->message), "No connection: %s.", why[0] ? why : curl_easy_strerror(res));
+  return status;
+}
+
+/* --- links --- */
+
+static void percent_decode(char *s) {
+  char *out = s;
+  for (; *s; ++s) {
+    int a, b;
+    if (*s == '%' && (a = hex_digit(s[1])) >= 0 && (b = hex_digit(s[2])) >= 0 && (a | b)) {
+      *out++ = (char)(a << 4 | b);
+      s += 2;
+    } else *out++ = *s;
+  }
+  *out = 0;
+}
+
+static bool id_char(char c) { return isalnum((unsigned char)c) || c == '_' || c == '-'; }
+
+/* The player an invite names: "...newgame?id=<id>&name=<name>", in any wrapping. */
+static bool link_player(const char *link, char id[ID_MAX + 1], char *name, size_t name_size) {
+  id[0] = 0;
+  const char *query = strchr(link, '?');
+  for (const char *p = query; p; p = strchr(p + 1, '&')) {
+    if (strncmp(p + 1, "id=", 3) == 0 && !id[0]) {
+      char value[4 * ID_MAX];
+      snprintf(value, sizeof(value), "%.*s", (int)strcspn(p + 4, "&# \t\r\n\"'<"), p + 4);
+      percent_decode(value);
+      const size_t n = strlen(value);
+      if (n == 0 || n > ID_MAX) return false;
+      for (size_t i = 0; i < n; ++i)
+        if (!id_char(value[i])) return false;
+      memcpy(id, value, n + 1);
+    } else if (strncmp(p + 1, "name=", 5) == 0) {
+      char value[256];
+      snprintf(value, sizeof(value), "%.*s", (int)strcspn(p + 6, "&#\r\n\"<"), p + 6);
+      percent_decode(value);
+      for (char *c = value; *c; ++c)
+        if (*c == '+' || (unsigned char)*c < 0x20) *c = ' ';
+      snprintf(name, name_size, "%s", value);
+    }
+  }
+  return id[0] != 0;
+}
+
+/* The site a link belongs to and what follows its host; NULL for any other address. */
+static const char *link_site(const char *link, const char **path) {
+  static const struct {
+    const char *host, *site;
+  } kSites[] = {{"www.bikerace.me/", BR_REPLAY_GAME_LINKS}, {"bikerace.me/", BR_REPLAY_GAME_LINKS}, {"me.breaddevv.com/", BR_REPLAY_PLUS_LINKS}};
+  const char *scheme = strstr(link, "://");
+  const char *host = scheme ? scheme + 3 : link;
+  for (size_t i = 0; i < sizeof(kSites) / sizeof(kSites[0]); ++i) {
+    const size_t n = strlen(kSites[i].host);
+    size_t k = 0;
+    while (k < n && tolower((unsigned char)host[k]) == kSites[i].host[k]) ++k;
+    if (k < n) continue;
+    *path = host + n;
+    return kSites[i].site;
+  }
+  return NULL;
+}
+
+static bool find_player(job *j, char id[ID_MAX + 1], char *name, size_t name_size) {
+  char *link = j->link;
+  while (isspace((unsigned char)*link)) ++link;
+  if (link_player(link, id, name, name_size)) return true;
+  /* a link shared through another app may arrive escaped as a whole */
+  char decoded[sizeof(j->link)];
+  snprintf(decoded, sizeof(decoded), "%s", link);
+  percent_decode(decoded);
+  if (link_player(decoded, id, name, name_size)) return true;
+
+  const char *path = NULL, *site = link_site(link, &path);
+  if (!site) return fail(j, "That is not a Bike Race multiplayer link.");
+  if (strncmp(path, "play/", 5) == 0) path += 5;
+  else if (strncmp(path, "expand/", 7) == 0) path += 7;
+  char code[65];
+  size_t n = 0;
+  while (n < sizeof(code) - 1 && id_char(path[n])) code[n] = path[n], ++n;
+  code[n] = 0;
+  if (n == 0 || id_char(path[n])) return fail(j, "That is not a Bike Race multiplayer link.");
+  char url[256];
+  snprintf(url, sizeof(url), "%s/expand/%s", site, code);
+  text answer = {0};
+  const long status = request(j, url, NULL, NULL, &answer);
+  bool ok = false;
+  if (status == 200 && answer.data) ok = link_player(answer.data, id, name, name_size);
+  char *moved = NULL;
+  if (!ok && status >= 300 && status < 400 && curl_easy_getinfo(j->curl, CURLINFO_REDIRECT_URL, &moved) == CURLE_OK && moved)
+    ok = link_player(moved, id, name, name_size);
+  text_free(&answer);
+  if (ok) return true;
+  if (status == 0) return false;
+  return fail(j, "The link's server does not know this link. Try the full invite link.");
+}
+
+/* --- credentials --- */
+
+static bool random_hex(char out[33]) {
+  uint8_t bytes[16];
+#ifdef _WIN32
+  typedef BOOLEAN(APIENTRY * random_fn)(PVOID, ULONG); /* RtlGenRandom */
+  HMODULE lib = LoadLibraryA("advapi32.dll");
+  random_fn fill = lib ? (random_fn)(void (*)(void))GetProcAddress(lib, "SystemFunction036") : NULL;
+  const bool ok = fill && fill(bytes, sizeof(bytes));
+  if (lib) FreeLibrary(lib);
+#else
+  FILE *f = fopen("/dev/urandom", "rb");
+  const bool ok = f && fread(bytes, 1, sizeof(bytes), f) == sizeof(bytes);
+  if (f) fclose(f);
+#endif
+  for (int i = 0; ok && i < 16; ++i) snprintf(out + 2 * i, 3, "%02x", bytes[i]);
+  return ok;
+}
+
+static bool is_hex32(const char *s) {
+  for (int i = 0; i < 32; ++i)
+    if (hex_digit(s[i]) < 0) return false;
+  return s[32] == 0;
+}
+
+/* What follows `name` between quotes: accessKey: "..." */
+static bool token_field(const char *t, const char *name, char *out, size_t size) {
+  const char *p = strstr(t, name);
+  p = p ? strchr(p, '"') : NULL;
+  const char *end = p ? strchr(p + 1, '"') : NULL;
+  if (!end || (size_t)(end - p) > size) return false;
+  memcpy(out, p + 1, (size_t)(end - p - 1));
+  out[end - p - 1] = 0;
+  return out[0] != 0;
+}
+
+static bool ask_token(job *j, const char *uid, const char *key) {
+  struct timespec now;
+  timespec_get(&now, TIME_UTC);
+  const time_t seconds = now.tv_sec;
+  struct tm utc;
+#ifdef _WIN32
+  gmtime_s(&utc, &seconds);
+#else
+  gmtime_r(&seconds, &utc);
+#endif
+  char date[32], stamp[48], signature[64], url[512];
+  strftime(date, sizeof(date), "%Y-%m-%dT%H:%M:%S", &utc);
+  snprintf(stamp, sizeof(stamp), "%s.%03dZ", date, (int)(now.tv_nsec / 1000000));
+  uint8_t mac[32];
+  hmac_sha256(key, stamp, mac);
+  base64_encode(mac, 32, signature);
+  char *stamp_part = curl_easy_escape(j->curl, stamp, 0), *signature_part = curl_easy_escape(j->curl, signature, 0);
+  snprintf(url, sizeof(url), BR_REPLAY_TOKEN_URL "/gettoken?uid=%s&timestamp=%s&signature=%s", uid, stamp_part ? stamp_part : "",
+           signature_part ? signature_part : "");
+  curl_free(stamp_part);
+  curl_free(signature_part);
+  text answer = {0};
+  bool ok = false;
+  if (request(j, url, NULL, NULL, &answer) == 200 && answer.data) {
+    /* base64 of the IV and the AES text; the key is the device's */
+    uint8_t *data = (uint8_t *)answer.data, raw_key[16];
+    for (int i = 0; i < 16; ++i) raw_key[i] = (uint8_t)(hex_digit(key[2 * i]) << 4 | hex_digit(key[2 * i + 1]));
+    const size_t n = base64_decode(data, answer.size);
+    const size_t plain = n > 16 ? aes128_cbc_decrypt(raw_key, data, data + 16, n - 16) : 0;
+    if (plain) {
+      char *t = (char *)data + 16, expires[32];
+      t[plain] = 0;
+      ok = token_field(t, "accessKey", g_token.access, sizeof(g_token.access)) &&
+           token_field(t, "secretKey", g_token.secret, sizeof(g_token.secret)) &&
+           token_field(t, "securityToken", g_token.session, sizeof(g_token.session)) && token_field(t, "expirationDate", expires, sizeof(expires));
+      g_token.expires = ok ? strtod(expires, NULL) / 1000.0 : 0.0;
+    }
+  }
+  text_free(&answer);
+  return ok;
+}
+
+/* Credentials good for a while yet. The device id is random and made once, as the game does. */
+static bool connect_store(job *j) {
+  if (g_token.expires > (double)time(NULL) + 900.0) return true;
+  char uid[33] = "", key[33] = "";
+  FILE *f = fopen(j->device_file, "r");
+  if (f) {
+    if (fscanf(f, "%32s %32s", uid, key) != 2) uid[0] = 0;
+    fclose(f);
+  }
+  if (is_hex32(uid) && is_hex32(key) && ask_token(j, uid, key)) return true;
+  if (stopped(j)) return false;
+  if (!random_hex(uid) || !random_hex(key)) return fail(j, "Could not make a device id.");
+  char url[256];
+  snprintf(url, sizeof(url), BR_REPLAY_TOKEN_URL "/registerdevice?uid=%s&key=%s", uid, key);
+  text answer = {0};
+  const long status = request(j, url, NULL, NULL, &answer);
+  text_free(&answer);
+  if (status == 0) return false;
+  if (status != 200 || !ask_token(j, uid, key)) return fail(j, "Bike Race's servers did not let FrameTee in. Try again later.");
+  if ((f = fopen(j->device_file, "w"))) {
+    fprintf(f, "%s %s\n", uid, key);
+    fclose(f);
+  }
+  return true;
+}
+
+/* --- the match store --- */
+
+static void pause_ms(int ms) {
+#ifdef _WIN32
+  Sleep((DWORD)ms);
+#else
+  usleep((useconds_t)ms * 1000);
+#endif
+}
+
+static bool store_read(job *j, const char *target, const char *body, text *out) {
+  for (int attempt = 0;; ++attempt) {
+    text_free(out);
+    const long status = request(j, BR_REPLAY_STORE_URL, target, body, out);
+    if (status == 200 && out->data) return true;
+    if (status == 0) return false;
+    /* told to slow down, or a hiccup on their side */
+    const bool again = status >= 500 || (out->data && (strstr(out->data, "Throughput") || strstr(out->data, "Throttling")));
+    if (!again || attempt >= 3 || stopped(j)) {
+      if (!again) g_token.expires = 0.0; /* perhaps the credentials: get new ones next time */
+      /* {"__type":"...#AccessDeniedException",...} */
+      char type[128] = "", *reason = type;
+      if (out->data) js_text(js_get(out->data, "__type"), type, sizeof(type));
+      if (strchr(type, '#')) reason = strchr(type, '#') + 1;
+      snprintf(j->message, sizeof(j->message), "Bike Race's match server refused the request (HTTP %ld%s%s).", status, reason[0] ? ", " : "", reason);
+      return false;
+    }
+    pause_ms(300 << attempt);
+  }
+}
+
+/* A row's key: its id, and the MD5 of the id in lower case. */
+static void add_key(text *t, const char *id) {
+  char lower[2 * ID_MAX + 2], hash[33];
+  size_t n = 0;
+  for (; id[n] && n + 1 < sizeof(lower); ++n) lower[n] = (char)tolower((unsigned char)id[n]);
+  lower[n] = 0;
+  uint8_t digest[16];
+  br_md5((const uint8_t *)lower, n, digest);
+  for (int i = 0; i < 16; ++i) snprintf(hash + 2 * i, 3, "%02X", digest[i]);
+  text_str(t, "{\"id\":{\"S\":\"");
+  text_str(t, id);
+  text_str(t, "\"},\"md5\":{\"S\":\"");
+  text_str(t, hash);
+  text_str(t, "\"}}");
+}
+
+static bool all_digits(const char *s) {
+  for (; *s; ++s)
+    if (!isdigit((unsigned char)*s)) return false;
+  return true;
+}
+
+/* GameSession.buildId: two numbers with the smaller first, anything else with the greater text first. */
+static void match_id(const char *a, const char *b, char *out, size_t size) {
+  bool a_first;
+  if (all_digits(a) && all_digits(b)) {
+    const char *x = a, *y = b;
+    while (*x == '0' && x[1]) ++x;
+    while (*y == '0' && y[1]) ++y;
+    const size_t nx = strlen(x), ny = strlen(y);
+    a_first = nx != ny ? nx < ny : strcmp(x, y) < 0;
+  } else a_first = strcmp(a, b) > 0;
+  snprintf(out, size, "%s_%s", a_first ? a : b, a_first ? b : a);
+}
+
+/* Keeps the fastest runs, fastest first. */
+static void keep_best(run *r, const candidate *c) {
+  int at = r->count;
+  while (at > 0 && r->best[at - 1].time > c->time) --at;
+  if (at >= RUN_CANDIDATES) return;
+  if (r->count < RUN_CANDIDATES) ++r->count;
+  memmove(&r->best[at + 1], &r->best[at], (size_t)(r->count - at - 1) * sizeof(*c));
+  r->best[at] = *c;
+}
+
+/* The listed run of a level and bike, added when new; NULL when out of memory. */
+static run *listed_run(job *j, int world, int level, int bike) {
+  for (int i = 0; i < j->run_count; ++i)
+    if (j->runs[i].world == world && j->runs[i].level == level && j->runs[i].bike == bike) return &j->runs[i];
+  if (j->run_count == j->run_room) {
+    const int room = j->run_room ? 2 * j->run_room : 64;
+    run *grown = (run *)realloc(j->runs, (size_t)room * sizeof(run));
+    if (!grown) return NULL;
+    j->runs = grown;
+    j->run_room = room;
+  }
+  run *r = &j->runs[j->run_count++];
+  *r = (run){.world = world, .level = level, .bike = bike};
+  return r;
+}
+
+/* One race of a match: `turn` is "ct" (being played) or "lt" (the one before). Whoever started the
+ * race is its creator; the other player is the opponent. */
+static void check_race(job *j, const char *item, const char *turn, const char *id) {
+  char key[8], creator[ID_MAX + 1], time_text[32], other[ID_MAX + 1];
+#define KEY(rest) (snprintf(key, sizeof(key), "%s%s", turn, rest), key)
+  const int world = attribute_int(item, KEY("w")), level = attribute_int(item, KEY("l"));
+  if (j->kind == JOB_LIST ? world < 1 || level < 1 : world != j->run.world || level != j->run.level) return;
+  if (!attribute_text(item, KEY("cid"), creator, sizeof(creator))) return;
+  const bool started = strcmp(creator, id) == 0;
+  if (!attribute_text(item, KEY(started ? "ct" : "ot"), time_text, sizeof(time_text))) return; /* not ridden yet */
+  const int bike = attribute_int(item, KEY(started ? "cm" : "om"));
+  if (j->kind == JOB_LIST ? bike < 0 : bike != j->run.bike) {
+    j->other_bike = true;
+    return;
+  }
+  candidate c = {0};
+  c.time = strtof(time_text, NULL);
+  if (!(c.time > 0.f)) { /* a crash */
+    j->unfinished = true;
+    return;
+  }
+  snprintf(c.ghost, sizeof(c.ghost), "%s", KEY(started ? "cd" : "od"));
+#undef KEY
+  if (!attribute_text(item, "id", c.match, sizeof(c.match))) return;
+  /* the player's name, from their side of the match */
+  attribute_text(item, "cru", other, sizeof(other));
+  attribute_text(item, strcmp(other, id) == 0 ? "cna" : "ona", c.player, sizeof(c.player));
+  if (!c.player[0]) snprintf(c.player, sizeof(c.player), "%s", j->player[0] ? j->player : "Player");
+  run *r = j->kind == JOB_LIST ? listed_run(j, world, level, bike) : &j->run;
+  if (r) keep_best(r, &c);
+}
+
+/* Reads up to MATCHES_PER_READ matches, without their ghosts. */
+static bool read_matches(job *j, const char *id, const char *keys) {
+  text body = {0}, answer = {0};
+  text_str(&body, "{\"RequestItems\":{\"" MATCHES_TABLE "\":{\"ProjectionExpression\":\"id,cru,cna,ona,"
+                  "ctw,ctl,ctcid,ctcm,ctom,ctct,ctot,ltw,ltl,ltcid,ltcm,ltom,ltct,ltot\",\"Keys\":[");
+  text_str(&body, keys);
+  text_str(&body, "]}}}");
+  bool ok = false;
+  for (int attempt = 0; !body.failed && store_read(j, "BatchGetItem", body.data, &answer); ++attempt) {
+    ok = true;
+    for (const char *item = js_first(js_get(js_get(answer.data, "Responses"), MATCHES_TABLE)); item; item = js_next(item)) {
+      check_race(j, item, "ct", id);
+      check_race(j, item, "lt", id);
+      atomic_fetch_add(&j->matches, 1);
+    }
+    /* what it had no room for comes back as the request to make next */
+    const char *left = js_get(answer.data, "UnprocessedKeys");
+    const char *left_end = left ? js_skip(left) : NULL;
+    if (!left_end || !js_get(left, MATCHES_TABLE) || attempt >= 5 || stopped(j)) break;
+    text_free(&body);
+    text_str(&body, "{\"RequestItems\":");
+    text_add(&body, left, (size_t)(left_end - left));
+    text_str(&body, "}");
+    ok = false;
+    pause_ms(200 << attempt);
+  }
+  text_free(&body);
+  text_free(&answer);
+  return ok;
+}
+
+/* A stored ghost as "[x,y,angle,...]" text; malloc'd. */
+static char *unpack_ghost(uint8_t *data, size_t size) {
+  if (size > 2 && data[0] == 'H' && data[1] == '4') size = base64_decode(data, size); /* base64 of a gzip */
+  char *out = (char *)malloc(MAX_GHOST_TEXT + 1);
+  if (!out) return NULL;
+  int n = -1;
+  if (size > 0 && data[0] == '[') {
+    n = size <= MAX_GHOST_TEXT ? (int)size : -1;
+    if (n > 0) memcpy(out, data, size);
+  } else if (size > 18 && data[0] == 0x1f && data[1] == 0x8b && data[2] == 8) {
+    /* the gzip header, with the optional parts its flags announce */
+    size_t at = 10;
+    if (data[3] & 4) at += 2u + data[at] + ((size_t)data[at + 1] << 8);
+    for (int part = 8; part <= 16; part *= 2)
+      if (data[3] & part) {
+        while (at < size && data[at]) ++at;
+        ++at;
+      }
+    if (data[3] & 2) at += 2;
+    if (at + 8 < size) n = stbi_zlib_decode_noheader_buffer(out, (int)MAX_GHOST_TEXT, (const char *)data + at, (int)(size - at));
+  }
+  if (n <= 0) {
+    free(out);
+    return NULL;
+  }
+  out[n] = 0;
+  return out;
+}
+
+/* Writes the recording for a run whose ghost is `ghost`; false when it is not one. */
+static bool write_recording(job *j, const candidate *c, const char *ghost) {
+  int numbers = 0;
+  for (const char *v = js_first(ghost); v; v = js_next(v)) ++numbers;
+  if (numbers < 6 || numbers % 3 || numbers / 3 > MAX_SAMPLES) return false;
+  char line[256];
+  snprintf(line, sizeof(line), "brreplay 1\nplayer %s\nworld %d\nlevel %d\nbike %d\ntime %.6f\nsamples %d\n", c->player, j->run.world, j->run.level,
+           j->run.bike, (double)c->time, numbers / 3);
+  text_free(&j->recording);
+  text_str(&j->recording, line);
+  int i = 0;
+  for (const char *v = js_first(ghost); v; v = js_next(v)) {
+    snprintf(line, sizeof(line), "%lld%c", strtoll(v, NULL, 10), ++i % 3 ? ' ' : '\n');
+    text_str(&j->recording, line);
+  }
+  br_replay check;
+  if (j->recording.failed || !br_replay_parse(&check, j->recording.data, j->recording.size, line, sizeof(line))) return false;
+  br_replay_free(&check);
+  return true;
+}
+
+/* Reads the linked player's matches: into j->run, or every run into j->runs. */
+static bool find_runs(job *j) {
+  char id[ID_MAX + 1];
+  atomic_store(&j->stage, STAGE_LINK);
+  if (!find_player(j, id, j->player, sizeof(j->player))) return false;
+  atomic_store(&j->stage, STAGE_CONNECT);
+  if (!connect_store(j)) return false;
+
+  /* the player's opponents */
+  text body = {0}, user = {0}, keys = {0};
+  bool ok = false;
+  text_str(&body, "{\"TableName\":\"" USERS_TABLE "\",\"ProjectionExpression\":\"ops\",\"Key\":");
+  add_key(&body, id);
+  text_str(&body, "}");
+  atomic_store(&j->stage, STAGE_MATCHES);
+  if (body.failed || !store_read(j, "GetItem", body.data, &user)) goto done;
+  const char *opponent = js_first(attribute(js_get(user.data, "Item"), "ops", "SS"));
+  if (!opponent) {
+    fail(j, "The player of this link has no matches.");
+    goto done;
+  }
+  int in_read = 0, total = 0;
+  while (opponent && total < MAX_MATCHES && !stopped(j)) {
+    char other[ID_MAX + 1], match[2 * ID_MAX + 2];
+    bool valid = js_text(opponent, other, sizeof(other)) && other[0] && strcmp(other, id) != 0;
+    for (const char *c = other; valid && *c; ++c) valid = id_char(*c);
+    opponent = js_next(opponent);
+    if (valid) {
+      match_id(id, other, match, sizeof(match));
+      if (in_read) text_str(&keys, ",");
+      add_key(&keys, match);
+      ++in_read;
+      ++total;
+    }
+    if (in_read && (in_read == MATCHES_PER_READ || !opponent)) {
+      if (keys.failed || !read_matches(j, id, keys.data)) goto done;
+      text_free(&keys);
+      in_read = 0;
+    }
+  }
+  ok = !stopped(j);
+done:
+  text_free(&body);
+  text_free(&user);
+  text_free(&keys);
+  return ok;
+}
+
+/* Downloads the fastest of j->run whose ghost is there. */
+static bool fetch_ghost(job *j) {
+  text body = {0}, answer = {0};
+  bool ok = false;
+  if (j->run.count && !connect_store(j)) return false;
+  atomic_store(&j->stage, STAGE_GHOST);
+  for (int i = 0; i < j->run.count && !ok && !stopped(j); ++i) {
+    const candidate *c = &j->run.best[i];
+    text_free(&body);
+    /* a batch of one: the game only reads matches in batches, and the store takes no other read of them */
+    text_str(&body, "{\"RequestItems\":{\"" MATCHES_TABLE "\":{\"ProjectionExpression\":\"");
+    text_str(&body, c->ghost);
+    text_str(&body, "\",\"Keys\":[");
+    add_key(&body, c->match);
+    text_str(&body, "]}}}");
+    const char *item = NULL;
+    for (int attempt = 0; attempt < 5 && !item && !stopped(j); ++attempt) {
+      if (attempt) pause_ms(200 << attempt);
+      if (body.failed || !store_read(j, "BatchGetItem", body.data, &answer)) goto done;
+      item = js_first(js_get(js_get(answer.data, "Responses"), MATCHES_TABLE));
+      if (!js_get(js_get(answer.data, "UnprocessedKeys"), MATCHES_TABLE)) break;
+    }
+    size_t size = 0;
+    uint8_t *packed = item ? js_bytes(attribute(item, c->ghost, "S"), &size) : NULL;
+    char *ghost = packed ? unpack_ghost(packed, size) : NULL;
+    ok = ghost && write_recording(j, c, ghost);
+    free(ghost);
+    free(packed);
+    if (ok) snprintf(j->name, sizeof(j->name), "%s - %.3fs", c->player, (double)c->time);
+  }
+  if (!ok) {
+    const char *why = j->run.count    ? " The run that matches has no replay."
+                      : j->unfinished ? " The runs that match did not finish."
+                      : j->other_bike ? " There are runs on this level with other bikes."
+                                      : "";
+    snprintf(j->message, sizeof(j->message), "No replay on %s with %s.%s", j->level_name, j->bike_name, why);
+  }
+done:
+  text_free(&body);
+  text_free(&answer);
+  return ok;
+}
+
+static int run_order(const void *pa, const void *pb) {
+  const run *a = (const run *)pa, *b = (const run *)pb;
+  if (a->world != b->world) return a->world - b->world;
+  if (a->level != b->level) return a->level - b->level;
+  return a->bike - b->bike;
+}
+
+static bool search(job *j) {
+  if (j->kind == JOB_FETCH) return fetch_ghost(j);
+  if (!find_runs(j)) return false;
+  if (j->kind == JOB_FIND) return fetch_ghost(j);
+  if (j->run_count == 0) return fail(j, "This player's matches have no finished runs.");
+  qsort(j->runs, (size_t)j->run_count, sizeof(run), run_order);
+  return true;
+}
+
+static void job_free(job *j) {
+  text_free(&j->recording);
+  free(j->runs);
+  free(j);
+}
+
+static void job_run(job *j) {
+  while (atomic_flag_test_and_set(&g_searching)) pause_ms(20);
+  j->curl = curl_easy_init();
+  j->ok = j->curl ? search(j) : fail(j, "Could not start the download.");
+  if (j->curl) curl_easy_cleanup(j->curl);
+  j->curl = NULL;
+  atomic_flag_clear(&g_searching);
+  /* whoever comes second frees it: the window when it still waits, else this thread */
+  if (atomic_exchange(&j->state, JOB_DONE) == JOB_ABANDONED) job_free(j);
+}
+
+#ifdef _WIN32
+static void __cdecl job_thread(void *arg) { job_run((job *)arg); }
+#else
+static void *job_thread(void *arg) {
+  job_run((job *)arg);
+  return NULL;
+}
+#endif
+
+/* ---- the window --------------------------------------------------------------------------- */
+
+static job *g_job;
+static bool g_open_popup, g_focus_link;
+static char g_link[2048];
+static char g_message[320];
+
+static void drop_job(job **slot) {
+  if (*slot && atomic_exchange(&(*slot)->state, JOB_ABANDONED) == JOB_DONE) job_free(*slot);
+  *slot = NULL;
+}
+
+/* Starts a job into *slot; `wanted` is the run to find or download. */
+static void start_job(const ft_engine_api *engine, job **slot, int kind, const br_replay_target *target, const run *wanted) {
+  static bool ready;
+  if (!ready) curl_global_init(CURL_GLOBAL_DEFAULT);
+  ready = true;
+  g_message[0] = 0;
+  job *j = (job *)calloc(1, sizeof(*j));
+  if (!j) return;
+  snprintf(j->link, sizeof(j->link), "%s", g_link);
+  j->kind = kind;
+  if (wanted) j->run = *wanted;
+  if (target) {
+    j->bike_code = target->bike_code;
+    snprintf(j->level_name, sizeof(j->level_name), "%s", target->level_name);
+    snprintf(j->bike_name, sizeof(j->bike_name), "%s", target->bike_name);
+  }
+  engine->resolve_cache_path("replay_device.txt", j->device_file, sizeof(j->device_file));
+#ifdef _WIN32
+  const bool started = _beginthread(job_thread, 0, j) != (uintptr_t)-1L;
+#else
+  pthread_t thread;
+  const bool started = pthread_create(&thread, NULL, job_thread, j) == 0;
+  if (started) pthread_detach(thread);
+#endif
+  if (started) *slot = j;
+  else {
+    job_free(j);
+    snprintf(g_message, sizeof(g_message), "Could not start the search.");
+  }
+}
+
+void br_replay_open(void) {
+  g_open_popup = g_focus_link = true;
+  g_message[0] = 0;
+}
+
+static void show_progress(job *j) {
+  const int matches = atomic_load(&j->matches);
+  switch (atomic_load(&j->stage)) {
+  case STAGE_LINK: igText("Opening the link..."); break;
+  case STAGE_CONNECT: igText("Connecting..."); break;
+  case STAGE_MATCHES: igText("Searching... %d matches", matches); break;
+  default: igText("Downloading the replay..."); break;
+  }
+}
+
+/* --- the maps menu's search --- */
+
+typedef struct found_run {
+  run run;
+  bool known; /* the level and the bike are there to open */
+  char level_name[96], bike_name[96], level_id[64];
+  int64_t bike_code;
+} found_run;
+
+static job *g_list_job;
+static found_run *g_found;
+static int g_found_count, g_clicked = -1;
+static char g_maps_message[320];
+
+/* A replay waiting for its level to open. */
+static struct {
+  bool waiting;
+  unsigned opens; /* levels opened before it was asked for */
+  int world, level;
+  int64_t bike_code;
+  char name[128];
+  text recording;
+} g_next;
+
+void br_replay_forget(void) {
+  text_free(&g_next.recording);
+  g_next.waiting = false;
+}
+
+static void list_found(job *j, br_replay_describe describe) {
+  free(g_found);
+  g_found_count = 0;
+  g_found = (found_run *)calloc((size_t)j->run_count, sizeof(*g_found));
+  for (int i = 0; g_found && i < j->run_count; ++i) {
+    found_run *f = &g_found[g_found_count++];
+    f->run = j->runs[i];
+    br_replay_target t = {.world = f->run.world, .level = f->run.level, .bike = f->run.bike};
+    f->known = describe(&t, f->level_id, sizeof(f->level_id));
+    f->bike_code = t.bike_code;
+    snprintf(f->level_name, sizeof(f->level_name), "%s", t.level_name);
+    snprintf(f->bike_name, sizeof(f->bike_name), "%s", t.bike_name);
+  }
+}
+
+/* The highlight of a row in a table is the row only when the item spacing is its cell padding (see
+ * bike_picker_row in bikerace_game.c, whose list this one looks like). */
+static bool found_row(const found_run *f, bool selected) {
+  const ImGuiStyle *style = igGetStyle();
+  igTableNextRow(0, 0.f);
+  igTableNextColumn();
+  if (!f->known) igBeginDisabled(true);
+  igPushStyleVar_Vec2(ImGuiStyleVar_ItemSpacing, (ImVec2){style->ItemSpacing.x, style->CellPadding.y * 2.f});
+  const bool clicked = igSelectable_Bool(f->level_name, selected, ImGuiSelectableFlags_SpanAllColumns, (ImVec2){0.f, 0.f});
+  igPopStyleVar(1);
+  if (!f->known && igIsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) igSetTooltip("Your imported APKs do not have this map or bike.");
+  igTableNextColumn();
+  igTextUnformatted(f->bike_name, NULL);
+  igTableNextColumn();
+  igText("%.3f", (double)f->run.best[0].time);
+  if (!f->known) igEndDisabled();
+  return clicked;
+}
+
+bool br_replay_maps(const ft_engine_api *engine, br_replay_describe describe, unsigned opens) {
+  if (g_list_job && atomic_load(&g_list_job->state) == JOB_DONE) {
+    job *j = g_list_job;
+    if (!j->ok) snprintf(g_maps_message, sizeof(g_maps_message), "%s", j->message[0] ? j->message : "The search failed.");
+    else if (j->kind == JOB_LIST) list_found(j, describe);
+    else if (g_clicked >= 0 && g_clicked < g_found_count) {
+      /* the replay is here: open its level, and add it once that is there */
+      const found_run *f = &g_found[g_clicked];
+      br_replay_forget();
+      g_next.waiting = true;
+      g_next.opens = opens;
+      g_next.world = f->run.world;
+      g_next.level = f->run.level;
+      g_next.bike_code = f->bike_code;
+      snprintf(g_next.name, sizeof(g_next.name), "%s", j->name);
+      g_next.recording = j->recording;
+      memset(&j->recording, 0, sizeof(j->recording));
+      if (!engine->request_level(f->level_id)) {
+        br_replay_forget();
+        snprintf(g_maps_message, sizeof(g_maps_message), "The map could not be opened.");
+      }
+    }
+    drop_job(&g_list_job);
+  }
+
+  const bool back = igButton("< Maps", (ImVec2){0, 0});
+  igSameLine(0.f, 8.f);
+  igSetNextItemWidth(260.f);
+  bool go = igInputTextWithHint("##link", "Multiplayer link", g_link, sizeof(g_link), ImGuiInputTextFlags_EnterReturnsTrue, NULL, NULL);
+  igSameLine(0.f, 8.f);
+  go |= igButton("Search", (ImVec2){0, 0});
+  if (go && !g_list_job && g_link[0]) {
+    g_maps_message[0] = 0;
+    g_found_count = 0;
+    g_clicked = -1;
+    start_job(engine, &g_list_job, JOB_LIST, NULL, NULL);
+  }
+  if (g_list_job) show_progress(g_list_job);
+  else if (g_maps_message[0]) igTextWrapped("%s", g_maps_message);
+  else if (g_found_count > 0) igText("%d runs. Click one to open it.", g_found_count);
+
+  const ImGuiTableFlags flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_ScrollY;
+  if (g_found_count > 0 && igBeginTable("runs", 3, flags, (ImVec2){0, 0}, 0)) {
+    igTableSetupScrollFreeze(0, 1);
+    igTableSetupColumn("Map", ImGuiTableColumnFlags_WidthStretch, 0, 0);
+    igTableSetupColumn("Bike", ImGuiTableColumnFlags_WidthStretch, 0, 0);
+    igTableSetupColumn("Time", ImGuiTableColumnFlags_WidthFixed, 0, 0);
+    igTableHeadersRow();
+    for (int i = 0; i < g_found_count; ++i) {
+      const found_run *f = &g_found[i];
+      igPushID_Int(i);
+      if (found_row(f, i == g_clicked) && !g_list_job) {
+        const br_replay_target t = {.bike_code = f->bike_code, .level_name = f->level_name, .bike_name = f->bike_name};
+        g_clicked = i;
+        g_maps_message[0] = 0;
+        start_job(engine, &g_list_job, JOB_FETCH, &t, &f->run);
+      }
+      igPopID();
+    }
+    igEndTable();
+  }
+  if (back) drop_job(&g_list_job);
+  return !back;
+}
+
+/* Adds the replay a map was opened for, once that map is the open level. */
+static void add_waiting(const ft_engine_api *engine, const br_replay_target *target, unsigned opens) {
+  if (!g_next.waiting || opens == g_next.opens) return;
+  if (target->world == g_next.world && target->level == g_next.level) {
+    if (!engine->timeline_world_count || engine->timeline_world_count() == 0) return;
+    engine->set_starting_int(0, "bike", g_next.bike_code);
+    if (!engine->import_recording(g_next.name, g_next.recording.data, g_next.recording.size, "bike", g_next.bike_code)) {
+      br_replay_open();
+      snprintf(g_message, sizeof(g_message), "The replay could not be added.");
+    }
+  }
+  br_replay_forget();
+}
+
+void br_replay_ui(const ft_engine_api *engine, const br_replay_target *target, unsigned opens) {
+  add_waiting(engine, target, opens);
+  if (g_open_popup) igOpenPopup_Str("Replay", 0);
+  g_open_popup = false;
+  bool open = true;
+  const float em = igGetFontSize();
+  ImGuiViewport *view = igGetMainViewport();
+  igSetNextWindowPos((ImVec2){view->WorkPos.x + view->WorkSize.x * .5f, view->WorkPos.y + view->WorkSize.y * .5f}, ImGuiCond_Appearing,
+                     (ImVec2){.5f, .5f});
+  if (!igBeginPopupModal("Replay", &open, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
+    if (g_job) drop_job(&g_job); /* closed while searching */
+    return;
+  }
+  bool imported = false;
+  if (g_job && atomic_load(&g_job->state) == JOB_DONE) {
+    job *j = g_job;
+    if (!j->ok) snprintf(g_message, sizeof(g_message), "%s", j->message[0] ? j->message : "The search failed.");
+    else if (j->run.world != target->world || j->run.level != target->level) snprintf(g_message, sizeof(g_message), "The level changed during the search.");
+    else {
+      imported = engine->import_recording(j->name, j->recording.data, j->recording.size, "bike", j->bike_code);
+      if (!imported) snprintf(g_message, sizeof(g_message), "The replay could not be added.");
+    }
+    drop_job(&g_job);
+  }
+  const bool searching = g_job != NULL;
+  const char *problem = target->world < 1   ? "Replays are only on the game's own levels."
+                        : target->bike < 0 ? "Multiplayer does not have the selected bike."
+                                           : NULL;
+  igBeginDisabled(searching);
+  if (g_focus_link) igSetKeyboardFocusHere(0);
+  g_focus_link = false;
+  igSetNextItemWidth(em * 26.f);
+  bool go = igInputTextWithHint("##link", "Multiplayer link", g_link, sizeof(g_link), ImGuiInputTextFlags_EnterReturnsTrue, NULL, NULL);
+  igSameLine(0.f, -1.f);
+  igBeginDisabled(problem != NULL || !g_link[0]);
+  go |= igButton(ICON_FA_FILE_IMPORT " Import", (ImVec2){0, 0});
+  if (igIsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) igSetTooltip("%s, %s", target->level_name, target->bike_name);
+  igEndDisabled();
+  igEndDisabled();
+  if (go && !searching && !problem && g_link[0]) {
+    const run wanted = {.world = target->world, .level = target->level, .bike = target->bike};
+    start_job(engine, &g_job, JOB_FIND, target, &wanted);
+  }
+
+  igPushTextWrapPos(em * 32.f);
+  if (g_job) {
+    show_progress(g_job);
+  } else if (problem || g_message[0]) {
+    igTextColored((ImVec4){1.f, .45f, .4f, 1.f}, "%s", problem ? problem : g_message);
+  }
+  igPopTextWrapPos();
+  if (imported || !open) igCloseCurrentPopup();
+  igEndPopup();
+}

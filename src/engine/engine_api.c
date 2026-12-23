@@ -25,6 +25,7 @@
 #include <user_interface/starting_state.h>
 #include <stdint.h>
 #include <user_interface/undo_redo.h>
+#include <user_interface/recording_import.h>
 #include <user_interface/timeline/timeline_commands.h>
 #include <user_interface/input_effects.h>
 #include <user_interface/timeline/timeline_interaction.h>
@@ -713,6 +714,10 @@ static bool api_savestate(int32_t *out_world_index, int32_t *out_tick) {
   return true;
 }
 
+static bool api_import_recording(const char *name, const void *data, size_t size, const char *prop_id, int64_t value) {
+  return g_engine && recording_import_data(&g_engine->user_interface, name, data, size, prop_id, value);
+}
+
 static uint32_t api_dropped_files(const char *const **out_paths) {
   if (out_paths) *out_paths = NULL;
   if (!have_graphics()) return 0;
@@ -1147,6 +1152,7 @@ const ft_engine_api *engine_api_init(gfx_handler_t *handler) {
       .set_starting_int = api_set_starting_int,
       .recording_mouse_axis = api_recording_mouse_axis,
       .savestate = api_savestate,
+      .import_recording = api_import_recording,
   };
   return &api;
 }

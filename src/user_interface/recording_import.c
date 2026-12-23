@@ -524,6 +524,56 @@ static void choose_suggested(game_host_t *host, timeline_recording_t *recording)
   }
 }
 
+bool recording_import_data(ui_handler_t *ui, const char *name, const void *data, size_t size, const char *prop_id, int64_t value) {
+  timeline_state_t *ts = &ui->timeline;
+  if (!recording_import_available(ui) || !ui->gfx_handler->level || ts->recording || imp.active) return false;
+  game_host_t *host = &ui->gfx_handler->game_host;
+  const int active = ts->active_group_index, selected = ts->selected_player_track_index;
+  if (active < 0 || active >= ts->group_count) return false;
+  timeline_recording_t *recording = recordings_add(ts, -1, name, data, size);
+  if (!recording) return false;
+  if (!recordings_wait(ts, recording) || !gh_recording_level_matches(host, recording->handle, ui->gfx_handler->level)) {
+    log_error(LOG_SOURCE, "Could not import '%s': %s", recording->name, recording->handle ? "it is of another level" : recording->error);
+    recordings_remove(ts, recording->id);
+    return false;
+  }
+
+  timeline_data_snapshot_t *before = commands_capture_timeline_data(ts);
+  int group = -1;
+  if (before) {
+    choose_suggested(host, recording);
+    group = add_recording_group(ui, recording, false);
+    free(imp.selected);
+    imp.selected = NULL;
+    imp.selected_count = 0;
+  }
+  if (group < 0) {
+    commands_free_timeline_data_snapshot(before);
+    recordings_remove(ts, recording->id);
+    return false;
+  }
+  ts->groups[group]->start_offset = ts->groups[active]->start_offset;
+  for (int i = 0; prop_id && i < model_group_track_count(ts, group); ++i) {
+    const int track = model_group_track_index(ts, group, i);
+    starting_config_t *config = &ts->player_tracks[track].starting_config;
+    config->enabled = true;
+    config->override_count = 1;
+    memset(&config->overrides[0], 0, sizeof(config->overrides[0]));
+    snprintf(config->overrides[0].prop_id, sizeof(config->overrides[0].prop_id), "%s", prop_id);
+    config->overrides[0].value.kind = FT_VALUE_INT;
+    config->overrides[0].value.as.i = value;
+    model_apply_starting_config(ts, track);
+  }
+  // The run being worked on stays the one that plays, records and is selected.
+  model_set_active_group(ts, active);
+  ts->selected_player_track_index = selected;
+  undo_command_t *change = commands_create_timeline_data_change(ui, before, "Import Replay");
+  if (change) undo_manager_register_command(&ui->undo_manager, change);
+  ui_mark_unsaved(ui);
+  log_info(LOG_SOURCE, "Imported '%s'.", recording->name);
+  return true;
+}
+
 static void render_players(ui_handler_t *ui, timeline_recording_t *recording) {
   game_host_t *host = &ui->gfx_handler->game_host;
   const int tps = game_ticks_per_second(host);

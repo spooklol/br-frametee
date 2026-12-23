@@ -57,7 +57,7 @@ extern "C" {
  * ------------------------------------------------------------------------- */
 
 /* Bumped on any breaking change to the structures or calls below. */
-#define FT_GAME_ABI_VERSION 38u
+#define FT_GAME_ABI_VERSION 39u
 
 /* Reserved for describing revisions of one ABI in diagnostics. */
 #define FT_GAME_ABI_REVISION 0u
@@ -1564,6 +1564,12 @@ typedef struct ft_engine_api {
   /* The savestate (FT_CAP_SAVESTATES): the world it is in (ft_render_frame.world_index) and its local
    * tick there (ft_render_frame.tick). False when there is none. Main thread. (ABI 38.) */
   bool (*savestate)(int32_t *out_world_index, int32_t *out_tick);
+  /* Adds the recording in `data` (a file's bytes, as recording_open reads them) to the project as a
+   * new group called `name`, with the players the recording suggests, starting where the active group
+   * does; the active group stays the active one. Its players start with property `prop_id` set to
+   * `value` (NULL for none). One undo step. False when there is no level or the recording is not one
+   * of the open level's. Main thread. (ABI 39.) */
+  bool (*import_recording)(const char *name, const void *data, size_t size, const char *prop_id, int64_t value);
 } ft_engine_api;
 
 /* The layer a 3D triangle names when it carries no texture. */
@@ -1990,6 +1996,11 @@ typedef struct ft_game_module {
    * is now: say the level and how the run on it went, so saved projects sort themselves. Main thread.
    * NULL or false keeps the engine's default (the level's name). (ABI 38.) */
   bool (*project_file_name)(ft_game *game, char *out, size_t out_size);
+  /* Optional, for recordings that do not come from files (a replay behind a link, say): the player
+   * asked to import one. The game shows its own window and hands the recording to
+   * ft_engine_api.import_recording; the editor then offers no file dialog for them. The button is
+   * named by constraints.recording_filter_name. Main thread. (ABI 39.) */
+  void (*recording_request)(ft_game *game);
 } ft_game_module;
 
 /* The one symbol a module must export.

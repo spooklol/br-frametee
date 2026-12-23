@@ -491,9 +491,32 @@ int init_gfx_handler(gfx_handler_t *handler) {
 // has. Going straight from immediate to FIFO made "vsync off" vsync after all, with its frame or two
 // of input delay, wherever there is no immediate (often under Wayland).
 static VkPresentModeKHR choose_present_mode(gfx_handler_t *handler, VkSurfaceKHR surface) {
-  if (handler->user_interface.vsync) return VK_PRESENT_MODE_FIFO_KHR;
+  if (handler->user_interface.vsync) {
+#ifdef _WIN32
+    // Some Windows drivers keep showing a FIFO swapchain's old image for a refresh or two, long after
+    // it was drawn over. Immediate does not, and wait_for_vsync() holds it to the display.
+    const VkPresentModeKHR paced[] = {VK_PRESENT_MODE_IMMEDIATE_KHR, VK_PRESENT_MODE_FIFO_KHR};
+    return ImGui_ImplVulkanH_SelectPresentMode(handler->g_physical_device, surface, paced, ARRAYSIZE(paced));
+#else
+    return VK_PRESENT_MODE_FIFO_KHR;
+#endif
+  }
   const VkPresentModeKHR modes[] = {VK_PRESENT_MODE_IMMEDIATE_KHR, VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_FIFO_KHR};
   return ImGui_ImplVulkanH_SelectPresentMode(handler->g_physical_device, surface, modes, ARRAYSIZE(modes));
+}
+
+#ifdef _WIN32
+// (declared here: windows.h comes later in this file, see there)
+extern long __stdcall DwmFlush(void);
+#endif
+
+// Vsync where the swapchain does not wait for the display itself.
+static void wait_for_vsync(const gfx_handler_t *handler) {
+#ifdef _WIN32
+  if (handler->user_interface.vsync && handler->g_main_window_data.PresentMode == VK_PRESENT_MODE_IMMEDIATE_KHR) DwmFlush();
+#else
+  (void)handler;
+#endif
 }
 
 // Whether the window's images take the viewport copied in (present_viewport_only); ImGui draws into them either way.
@@ -594,6 +617,8 @@ int gfx_begin_frame(gfx_handler_t *handler) {
   ImGui_ImplVulkanH_Frame *fd = &wd->Frames.Data[wd->FrameIndex];
   err = vkWaitForFences(handler->g_device, 1, &fd->Fence, VK_TRUE, UINT64_MAX);
   check_vk_result(err);
+
+  wait_for_vsync(handler);
 
   // The input of the frame is read only now, after every wait for the GPU and the swapchain (with
   // vsync up to a refresh): read before them, it would be that much older by the time the frame
