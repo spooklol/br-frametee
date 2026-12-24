@@ -74,6 +74,8 @@ bool gfx_render_export_frame(gfx_handler_t *handler, uint32_t width, uint32_t he
                              void (*draw)(gfx_handler_t *, float), float alpha, uint8_t *pixels);
 bool gfx_export_is_bgra(const gfx_handler_t *handler);
 
+#define MAX_RETIRED_TEXTURES 4096 // a game giving up all its art at once fits
+
 struct gfx_handler_t {
   // Backend Stuffs
   GLFWwindow *window;
@@ -139,7 +141,7 @@ struct gfx_handler_t {
     VkSampler sampler;
     VkDeviceMemory memory;
     uint64_t frame_serial;
-  } retire_textures[256];
+  } retire_textures[MAX_RETIRED_TEXTURES];
   uint32_t retire_count;
   struct {
     VkDescriptorSet descriptor_set;

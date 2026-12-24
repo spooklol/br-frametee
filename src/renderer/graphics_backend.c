@@ -10,6 +10,7 @@
 #include <system/fs.h>
 #include <system/input.h>
 #include <system/raw_mouse.h>
+#include <system/save.h>
 #include <user_interface/snippet_editor.h>
 #include <user_interface/timeline/timeline_interaction.h>
 #include <user_interface/timeline/timeline_model.h>
@@ -18,6 +19,8 @@
 extern bool g_is_headless;
 extern bool g_is_render_worker;
 extern bool g_hide_render_window;
+
+static gfx_handler_t *g_failure_handler; // whose project gfx_vulkan_failed() saves
 
 #include <GLFW/glfw3.h>
 // prototypes for the cached monitor wrappers defined below; NO_REDIRECT keeps the
@@ -29,6 +32,7 @@ extern bool g_hide_render_window;
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <vulkan/vulkan_core.h>
 
 #ifndef ARRAYSIZE
@@ -382,6 +386,7 @@ int init_gfx_handler(gfx_handler_t *handler) {
     return 0;
   }
 
+  g_failure_handler = handler;
   handler->g_allocator = NULL;
   handler->g_instance = VK_NULL_HANDLE;
   handler->g_physical_device = VK_NULL_HANDLE;
@@ -2490,4 +2495,35 @@ void mock_glfwGetMonitorContentScale(GLFWmonitor *monitor, float *xscale, float 
     }
   }
   glfwGetMonitorContentScale(monitor, xscale, yscale);
+}
+
+void gfx_vulkan_failed(VkResult err) {
+  static bool failing = false;
+  gfx_handler_t *handler = g_failure_handler;
+  // (saving must not come back here, and a run without a user has nobody to tell)
+  if (failing || g_is_headless || g_is_render_worker || !handler) abort();
+  failing = true;
+
+  // The editor's own state is intact, only the graphics are gone: keep the work in a new file, never
+  // over the project itself.
+  char dir[1024], path[1152], name[64];
+  path[0] = '\0';
+  const time_t now = time(NULL);
+  const struct tm *local = localtime(&now);
+  if (handler->level && local && fs_get_config_subdir("projects", dir, sizeof(dir)) &&
+      strftime(name, sizeof(name), "recovered %Y-%m-%d %H-%M-%S.tasp", local) > 0) {
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    if (save_project_snapshot(&handler->user_interface, path)) ui_add_recent_project(&handler->user_interface, path);
+    else path[0] = '\0';
+  }
+
+  char text[1600];
+  snprintf(text, sizeof(text), "The graphics driver stopped responding%s, so FrameTee has to close.\n\n%s%s",
+           err == VK_ERROR_DEVICE_LOST ? "" : " as it should", path[0] ? "Your project was saved to:\n" : "",
+           path[0] ? path : "No project was open, or it could not be saved.");
+  log_error("Vulkan", "Fatal error %d. %s%s", err, path[0] ? "Project saved to " : "Project not saved.", path);
+#ifdef _WIN32
+  if (!g_hide_render_window) MessageBoxA(NULL, text, "FrameTee", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+#endif
+  _Exit(EXIT_FAILURE);
 }

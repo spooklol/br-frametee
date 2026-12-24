@@ -551,6 +551,8 @@ struct renderer_state_t {
 };
 
 void check_vk_result(VkResult err);
+// Vulkan cannot go on (graphics_backend.c): saves a copy of the open project, says so and ends the program.
+void gfx_vulkan_failed(VkResult err);
 int renderer_init(gfx_handler_t *handler);
 void renderer_cleanup(gfx_handler_t *handler);
 // Every frame up to `serial` has completed on the GPU (UINT64_MAX: all of them,

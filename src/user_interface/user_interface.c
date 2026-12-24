@@ -273,8 +273,8 @@ static void render_game_settings_menu(ui_handler_t *ui) {
 
   const char *groups[MAX_GAME_SETTING_GROUPS];
   const int group_count = collect_setting_groups(host, groups, MAX_GAME_SETTING_GROUPS);
-  const bool draws_own_ui = host->module && host->module->ui;
-  if (group_count == 0 && !draws_own_ui) return;
+  // (settings of the Render tab are not in a group here: a game with nothing else gets no submenu)
+  if (group_count == 0) return;
 
   igSeparator();
   if (igBeginMenu(name, true)) {
@@ -284,8 +284,7 @@ static void render_game_settings_menu(ui_handler_t *ui) {
         igEndMenu();
       }
     }
-    // Whatever the game draws for itself follows its own settings, and stands
-    // alone for a game that declares none.
+    // Whatever the game draws for itself follows its own settings.
     ui_render_game_ui_slot(ui, FT_UI_SETTINGS, ui->timeline.selected_player_track_index);
     igEndMenu();
   }
@@ -2482,7 +2481,9 @@ static void draw_character_inspector(ui_handler_t *ui, ImVec2 start) {
 
   // input state
   input_record_t Input = ui->timeline.player_tracks[ui->timeline.selected_player_track_index].current_input;
-  if (!ui->timeline.recording) {
+  // The live keys are the input only of the tick about to be recorded. Going back over a take, the
+  // world replays what the take holds, so that is what is shown.
+  if (!ui->timeline.recording || interaction_cursor_held_by_take(&ui->timeline)) {
     int group_index = model_track_group_index(&ui->timeline, ui->timeline.selected_player_track_index);
     Input = recordings_display_input(&ui->timeline, ui->timeline.selected_player_track_index,
                                      model_group_playhead_tick(&ui->timeline, group_index));

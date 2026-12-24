@@ -75,6 +75,7 @@ static void flush_primitives(gfx_handler_t *handler, VkCommandBuffer command_buf
 static void destroy_mapped_buffer(gfx_handler_t *handler, buffer_t *buffer);
 // Frees the allocations the primitive paths have outgrown; see its definition.
 static void destroy_retired_buffers(gfx_handler_t *handler, uint64_t serial);
+static void release_buffer(gfx_handler_t *handler, buffer_t *buffer);
 static void flush_primitives3d(gfx_handler_t *h, VkCommandBuffer command_buffer);
 static primitive_ubo_t world_ubo(gfx_handler_t *h);
 void renderer_cleanup_atlas_renderer(gfx_handler_t *h, atlas_renderer_t *ar);
@@ -96,13 +97,13 @@ static void setup_vertex_descriptions(void);
 void check_vk_result(VkResult err) {
   if (err == VK_SUCCESS) return;
   log_error("Vulkan", "VkResult = %d", err);
-  if (err < 0) abort();
+  if (err < 0) gfx_vulkan_failed(err);
 }
 
 void check_vk_result_line(VkResult err, int line) {
   if (err == VK_SUCCESS) return;
   log_error("Vulkan", "VkResult = %d in renderer.c (line: %d)", err, line);
-  if (err < 0) abort();
+  if (err < 0) gfx_vulkan_failed(err);
 }
 
 static uint32_t find_memory_type(VkPhysicalDevice physical_device, uint32_t type_filter, VkMemoryPropertyFlags properties) {
@@ -1367,7 +1368,9 @@ texture_t *renderer_create_texture_from_rgba(gfx_handler_t *handler, const unsig
   vkUnmapMemory(handler->g_device, staging_buffer.memory);
 
   create_image(handler, width, height, 1, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TILING_OPTIMAL,
-               VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &texture->image, &texture->memory);
+               // (copied from as well: an atlas is sliced out of it)
+               VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &texture->image, &texture->memory);
   transition_image_layout(handler, renderer->transfer_command_pool, texture->image, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_LAYOUT_UNDEFINED,
                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, 0, 1);
   copy_buffer_to_image(handler, renderer->transfer_command_pool, staging_buffer.buffer, texture->image, width, height);
@@ -1454,13 +1457,8 @@ mesh_t *renderer_create_mesh_raw(gfx_handler_t *handler, const void *vertices, u
 
 void renderer_destroy_mesh(gfx_handler_t *h, mesh_t *mesh) {
   if (!mesh || !mesh->active) return;
-  vkDeviceWaitIdle(h->g_device);
-  vkDestroyBuffer(h->g_device, mesh->vertex_buffer.buffer, h->g_allocator);
-  vkFreeMemory(h->g_device, mesh->vertex_buffer.memory, h->g_allocator);
-  if (mesh->index_buffer.buffer != VK_NULL_HANDLE) {
-    vkDestroyBuffer(h->g_device, mesh->index_buffer.buffer, h->g_allocator);
-    vkFreeMemory(h->g_device, mesh->index_buffer.memory, h->g_allocator);
-  }
+  release_buffer(h, &mesh->vertex_buffer);
+  release_buffer(h, &mesh->index_buffer);
   memset(mesh, 0, sizeof(*mesh));
 }
 
@@ -1603,7 +1601,7 @@ void renderer_destroy_texture(gfx_handler_t *handler, texture_t *tex) {
   renderer_lock();
   gfx_handler_t *h = handler;
 
-  if (h->retire_count >= 256) {
+  if (h->retire_count >= MAX_RETIRED_TEXTURES) {
     renderer_unlock();
     vkDeviceWaitIdle(h->g_device);
     renderer_lock();
@@ -2028,6 +2026,15 @@ static void retire_buffer(gfx_handler_t *handler, const buffer_t *buffer) {
   // Draws this frame recorded before outgrowing it still read it.
   renderer->retired_buffers[renderer->retired_buffer_count].serial = handler->frame_serial;
   ++renderer->retired_buffer_count;
+}
+
+// Gives up a buffer draws may still read. Waiting for the GPU is not enough: the frame being
+// recorded is not submitted yet, and freeing what it draws from loses the device.
+static void release_buffer(gfx_handler_t *handler, buffer_t *buffer) {
+  if (buffer->buffer == VK_NULL_HANDLE) return;
+  // (out of memory for the list: leaked rather than freed under the GPU)
+  if (reserve_retired_buffers(&handler->renderer, 1)) retire_buffer(handler, buffer);
+  memset(buffer, 0, sizeof(*buffer));
 }
 
 // What frames up to `serial` outgrew: those frames, and so every draw recorded
@@ -2916,13 +2923,13 @@ static void renderer_build_atlas_renderer(gfx_handler_t *h, atlas_renderer_t *ar
 }
 
 void renderer_cleanup_atlas_renderer(gfx_handler_t *h, atlas_renderer_t *ar) {
+  // (retired, not destroyed: the frame being recorded may draw with them)
   if (ar->sampler) {
-    vkDestroySampler(h->g_device, ar->sampler, h->g_allocator);
+    texture_t sampler = {.active = true, .sampler = ar->sampler};
+    renderer_destroy_texture(h, &sampler);
+    ar->sampler = VK_NULL_HANDLE;
   }
-  if (ar->instance_buffer.buffer) {
-    vkDestroyBuffer(h->g_device, ar->instance_buffer.buffer, h->g_allocator);
-    vkFreeMemory(h->g_device, ar->instance_buffer.memory, h->g_allocator);
-  }
+  release_buffer(h, &ar->instance_buffer);
   if (ar->sprite_definitions) {
     free(ar->sprite_definitions);
     ar->sprite_definitions = NULL;
@@ -4041,7 +4048,7 @@ texture_t *renderer_create_texture_layered(gfx_handler_t *h, const unsigned char
     texture->format = format;
     snprintf(texture->path, sizeof(texture->path), "empty_runtime_texture");
     create_image(h, width, height, 1, 1, format, VK_IMAGE_TILING_OPTIMAL,
-                 VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &texture->image, &texture->memory);
     transition_image_layout(h, renderer->transfer_command_pool, texture->image, format, VK_IMAGE_LAYOUT_UNDEFINED,
                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 1, 0, 1);
@@ -4194,7 +4201,12 @@ void renderer_destroy_atlas(gfx_handler_t *h, atlas_renderer_t *ar) {
   if (!ar) return;
 
   renderer_lock();
-  vkDeviceWaitIdle(h->g_device);
+  // Its draws still waiting in the queue go with it.
+  for (uint32_t i = 0; i < r->queue.count;) {
+    render_command_t *command = &r->queue.commands[i];
+    if (command->type == RENDER_CMD_ATLAS_BATCH && command->data.atlas_batch.ar == ar) *command = r->queue.commands[--r->queue.count];
+    else ++i;
+  }
   for (uint32_t i = 0; i < r->dynamic_atlas_count; ++i) {
     if (r->dynamic_atlases[i] != ar) continue;
     r->dynamic_atlases[i] = r->dynamic_atlases[--r->dynamic_atlas_count];
@@ -4206,7 +4218,8 @@ void renderer_destroy_atlas(gfx_handler_t *h, atlas_renderer_t *ar) {
     if (ar->atlas_texture) {
       // Only the view is ours here: the sampler belongs to the atlas and is
       // released by renderer_cleanup_atlas_renderer just below.
-      if (ar->atlas_texture->image_view) vkDestroyImageView(h->g_device, ar->atlas_texture->image_view, h->g_allocator);
+      texture_t view = {.active = true, .image_view = ar->atlas_texture->image_view};
+      renderer_destroy_texture(h, &view);
       free(ar->atlas_texture);
       ar->atlas_texture = NULL;
     }

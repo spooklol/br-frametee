@@ -127,9 +127,7 @@ from drawing calls, later ones from encoded strings). So the start screen asks f
    other versions and mods are added afterwards with **Add bikes from APK...**).
 
 The import runs on a worker thread, started from the start screen (the drop zone, "Choose APK..."
-or **Import tracks from APK...**) or from the menu bar with a level open (**Bike Race > Import tracks
-from APK...**, which shows its progress in the status bar, then
-how it went for a few seconds). Dropping uses the engine's
+or **Import tracks from APK...**). Dropping uses the engine's
 `dropped_files` call (ABI 38).
 
 The game's server can add a starting ramp to World 1 Level 1 (the remote flag `start_ramp_enabled`);
@@ -227,8 +225,8 @@ own match store, read only, with an anonymous device id kept in the module's cac
 
 ## Playing a TAS back in the real game (videos)
 
-FrameTee exports the selected track's run with **Bike Race > Export TAS playback (.brtas)...** in the
-menu bar (`.brtas`: level id, tick count, then throttle, brake and tilt per tick from tick 0).
+The module's `brtas` exporter writes a track's run (`.brtas`: level id, tick count, then throttle,
+brake and tilt per tick from tick 0). It has no menu entry.
 
 The playback mod and the recording script below are the author's own tooling and are **not part of
 this repository** (or published); the `.brtas` layout is documented here so other tools can read
@@ -269,7 +267,7 @@ not by its obfuscated names, so it works with any version of the game and with m
 
 `BR_BIKE_TRACE=1` logs what the scan found (class, fields, tables) and what failed.
 
-**Importing.** The track import needs Bike Race 8.32.0 or newer and writes the full bike list. **Add bikes from APK...** (start screen, and the **Bike Race** menu) then takes an
+**Importing.** The track import needs Bike Race 8.32.0 or newer and writes the full bike list. **Add bikes from APK...** (start screen) then takes an
 APK of any version or a mod and appends every bike that looks new: stats, layout or art unlike every
 bike already listed. Nothing is replaced: a mod that changes a bike under its old id (most do) gives
 a new entry with the name the mod gives it and the APK file after it, such as `Vortex Bike (vortex)`

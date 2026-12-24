@@ -750,7 +750,7 @@ static void bike_sprite_load(const ft_engine_api *engine, int32_t bike) {
   if (!sprite->texture) return;
   const br_bike_visual *visual = bike_visual(bike);
   ft_sprite_rect rect = {0, 0, (uint32_t)(width * visual->crop_w), (uint32_t)(height * visual->crop_h)};
-  ft_atlas_desc ad = {sizeof(ad), sprite->texture, &rect, 1, 8};
+  ft_atlas_desc ad = {sizeof(ad), sprite->texture, &rect, 1, 1024}; /* one draw per bike with this art */
   sprite->atlas = engine->atlas_create(&ad);
   if (!sprite->atlas) {
     if (engine->texture_destroy) engine->texture_destroy(sprite->texture);
@@ -796,7 +796,7 @@ static void wheel_sprite_load(const ft_engine_api *engine, int index) {
       rects[i] = (ft_sprite_rect){(uint32_t)(width*kWheelCrop[i][0]), (uint32_t)(height*kWheelCrop[i][1]),
                                   (uint32_t)(width*(kWheelCrop[i][2]-kWheelCrop[i][0])), (uint32_t)(height*(kWheelCrop[i][3]-kWheelCrop[i][1]))};
   } else rects[0] = (ft_sprite_rect){0, 0, width, height};
-  ft_atlas_desc ad = {sizeof(ad), sprite->texture, rects, rect_count, 32};
+  ft_atlas_desc ad = {sizeof(ad), sprite->texture, rects, rect_count, 2048};
   sprite->atlas = engine->atlas_create(&ad);
   if (!sprite->atlas) { if (engine->texture_destroy) engine->texture_destroy(sprite->texture); sprite->texture = NULL; return; }
   sprite->width = rects[0].w; sprite->height = rects[0].h; sprite->state = 1;
@@ -3349,8 +3349,6 @@ static int32_t track_inputs(ft_game *game, int32_t track, int32_t *out_length) {
   return last;
 }
 
-static int32_t last_input_tick(ft_game *game, int32_t track) { return track_inputs(game, track, NULL); }
-
 /* How long a run may coast on after its track ends and still count as finishing: in the game the
  * bike rolls on once the inputs stop. */
 #define BR_COAST_TICKS (10 * BR_TICKS_PER_SECOND)
@@ -3375,22 +3373,6 @@ static bool export_run(ft_game *game, uint32_t index, const ft_export_request *r
   const bool ok = write_brtas(game, request->path, track, request->end_tick);
   if (request->progress) request->progress(request->progress_user, 1.f, ok ? "Done" : "Write failed");
   return ok;
-}
-
-/* The editor's menus do not list game exporters yet, so the module offers its own menu entry. */
-static int32_t g_export_track = 0;
-
-static void export_dialog_done(void *user, const char *path) {
-  ft_game *game = (ft_game *)user;
-  if (!game || !path || !path[0]) return;
-  const int32_t last = last_input_tick(game, g_export_track);
-  const bool ok = last >= 0 && write_brtas(game, path, g_export_track, last);
-  if (game->engine->log) {
-    char msg[1200];
-    if (ok) snprintf(msg, sizeof(msg), "Exported %d ticks to %s", last + 1, path);
-    else snprintf(msg, sizeof(msg), "Export failed (%s)", last < 0 ? "the track has no inputs" : path);
-    game->engine->log(ok ? FT_LOG_INFO : FT_LOG_ERROR, "BikeRace", msg);
-  }
 }
 
 #define BR_PANEL_PLAYER "Bike Race Player"
@@ -4563,11 +4545,6 @@ static void import_begin(const ft_engine_api *engine, const char *const *paths, 
 
 static void import_start(const ft_engine_api *engine, const char *const *paths, uint32_t count) { import_begin(engine, paths, count, false); }
 
-/* An import started from the Bike Race menu, with a level open: its progress and result show in the
- * editor's status bar, since the start screen (where imports show their progress) is not up. */
-static bool g_import_window;
-static double g_import_done_at = -1.0; /* when it finished (igGetTime), for hiding a result */
-
 static void import_dialog_done(void *user, const char *path) {
   const ft_engine_api *engine = (const ft_engine_api *)user;
   if (path && path[0]) import_start(engine, &path, 1);
@@ -4576,20 +4553,6 @@ static void import_dialog_done(void *user, const char *path) {
 static void add_bikes_dialog_done(void *user, const char *path) {
   const ft_engine_api *engine = (const ft_engine_api *)user;
   if (path && path[0]) import_begin(engine, &path, 1, true);
-}
-
-static void menu_import_dialog_done(void *user, const char *path) {
-  if (!path || !path[0]) return;
-  import_dialog_done(user, path);
-  g_import_window = true;
-  g_import_done_at = -1.0;
-}
-
-static void menu_add_bikes_dialog_done(void *user, const char *path) {
-  if (!path || !path[0]) return;
-  add_bikes_dialog_done(user, path);
-  g_import_window = true;
-  g_import_done_at = -1.0;
 }
 
 /* ---- removing everything imported --------------------------------------------- */
@@ -4738,59 +4701,6 @@ static void import_poll(const ft_engine_api *engine) {
 static const ImVec4_c kErrorColor = {1.0f, 0.45f, 0.4f, 1.0f};
 
 static void import_status(void);
-
-/* The menu's import, while a level is open: its progress, then how it went. */
-/* A menu import in the status bar: a small progress bar while it runs, then one line saying how it
- * went (details in its tooltip). A result goes away after a while, or with its x; a failure stays
- * until dismissed. The level's name goes first, since the editor shows it only when the game draws
- * nothing here. */
-#define BR_IMPORT_RESULT_SECONDS 10.0
-
-static void import_status_bar(ft_game *game) {
-  if (!g_import_window) return;
-  const int state = g_import.state;
-  if (state != IMPORT_RUNNING && g_import_done_at < 0.0) g_import_done_at = igGetTime();
-  if (state == IMPORT_DONE && igGetTime() - g_import_done_at > BR_IMPORT_RESULT_SECONDS) {
-    g_import_window = false;
-    return;
-  }
-  if (game && game->current_level) {
-    igTextUnformatted(game->current_level->name, NULL);
-    igSeparator();
-  }
-  if (state == IMPORT_RUNNING) {
-    char overlay[48];
-    snprintf(overlay, sizeof(overlay), "%s %d%%", g_import.add_bikes ? "Adding bikes" : "Importing",
-             (int)(g_import.progress * 100.f + .5f));
-    igProgressBar(g_import.progress, (ImVec2_c){180.f, 0.f}, overlay);
-    if (igIsItemHovered(0)) {
-      char message[96];
-      import_message_lock(&g_import);
-      snprintf(message, sizeof(message), "%s", g_import.message[0] ? g_import.message : "Starting");
-      import_message_unlock(&g_import);
-      igSetTooltip("%s", message);
-    }
-    return;
-  }
-  if (state == IMPORT_FAILED) {
-    igTextColored(kErrorColor, "%s failed", g_import.add_bikes ? "Adding bikes" : "Import");
-    if (igIsItemHovered(0)) igSetTooltip("%s", g_import.note[0] ? g_import.note : "The import failed.");
-  } else if (state == IMPORT_DONE && g_import.add_bikes) {
-    if (g_import.added > 0) {
-      igText("Added %d bike%s", g_import.added, g_import.added == 1 ? "" : "s");
-      if (igIsItemHovered(0)) igSetTooltip("At the end of the bike list: pick them in the Bike Race Player panel.");
-    } else {
-      igText("No new bikes");
-      if (igIsItemHovered(0)) igSetTooltip("Every bike in that APK matches one you already have.");
-    }
-  } else if (state == IMPORT_DONE) {
-    igText("Imported %d tracks", g_import.tracks);
-    if (igIsItemHovered(0))
-      igSetTooltip("They are in the start screen's track list.%s%s", g_import.note[0] ? "\n" : "", g_import.note);
-  }
-  if (igSmallButton("x##import")) g_import_window = false;
-  if (igIsItemHovered(0)) igSetTooltip("Dismiss");
-}
 
 static void import_status(void) {
   const int state = g_import.state;
@@ -5125,34 +5035,16 @@ static void replay_ui(ft_game *game, const ft_ui_frame *frame) {
 static void ui(ft_game *game, const ft_ui_frame *frame) {
   if (!game || !frame) return;
   if (frame->slot == FT_UI_PANELS) {
-    import_apply(game->engine, true); /* an import started from the menu while a level is open */
+    import_apply(game->engine, true); /* an import still running when a level was opened */
     ability_lane_update(game, frame);
     player_panel(game, frame);
     bike_mismatch_ui(game);
     replay_ui(game, frame);
     return;
   }
-  if (frame->slot == FT_UI_STATUS_BAR) {
-    import_status_bar(game);
-    return;
-  }
   if (frame->slot != FT_UI_MAIN_MENU) return;
   if (!igBeginMenu("Bike Race", true)) return;
-  const bool can_export = game->current_level && game->engine->save_file_dialog;
-  if (igMenuItem_Bool("Export TAS playback (.brtas)...", NULL, false, can_export)) {
-    g_export_track = frame->state.selected_player >= 0 ? frame->state.selected_player : 0;
-    char name[96];
-    snprintf(name, sizeof(name), "%s.brtas", game->current_level->name);
-    game->engine->save_file_dialog("Bike Race TAS playback", "brtas", name, export_dialog_done, game);
-  }
   if (igMenuItem_Bool("Open blank level", NULL, false, game->engine->request_level != NULL)) game->engine->request_level(BR_BLANK_ID);
-  /* (new tracks show in the track list on the start screen) */
-  if (igMenuItem_Bool("Import tracks from APK...", NULL, false, game->engine->open_file_dialog && g_import.state != IMPORT_RUNNING))
-    game->engine->open_file_dialog("Bike Race APK (8.32.0 or newer)", "apk,apks,xapk", menu_import_dialog_done, (void *)game->engine);
-  /* bikes from any version or mod, added to those of the game's import */
-  if (igMenuItem_Bool("Add bikes from APK...", NULL, false,
-                      game->engine->open_file_dialog && g_import.state != IMPORT_RUNNING && br_bikes_imported()))
-    game->engine->open_file_dialog("Bike Race APK (any version or mod)", "apk,apks,xapk", menu_add_bikes_dialog_done, (void *)game->engine);
   igEndMenu();
 }
 

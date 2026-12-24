@@ -775,7 +775,13 @@ static bool api_get_player_input(int32_t player, int32_t tick, void *out_record)
   // a stale value here makes cursor-directed controls lag the mouse. (`tick` is
   // the track's own, its group's: compared with the global playhead, a group
   // that starts later never reached it.)
-  if (ts->recording && tick >= model_group_playhead_tick(ts, model_track_group_index(ts, player))) {
+  // A tick a take already holds is not live: going back over the take replays it.
+  bool taken = false;
+  for (int i = 0; ts->recording && i < ts->player_tracks[player].recording_snippet_count && !taken; ++i) {
+    const input_snippet_t *take = &ts->player_tracks[player].recording_snippets[i];
+    taken = take->is_active && tick >= take->start_tick && tick < take->end_tick;
+  }
+  if (ts->recording && !taken && tick >= model_group_playhead_tick(ts, model_track_group_index(ts, player))) {
     memcpy(out_record, ts->player_tracks[player].current_input.bytes, game_input_size(&g_engine->game_host));
     return true;
   }

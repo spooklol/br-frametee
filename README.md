@@ -49,8 +49,6 @@ Tilt is the phone's angle in degrees, `+` to the left (front wheel up); the game
   on or off.
 - **File > Save As** names a project after the level, the time and the bike
   (`Desert 1 1 - 6.850s - Regular Bike`), so saved runs sort themselves.
-- **Bike Race > Export TAS playback (.brtas)...** writes a run's inputs, tick by tick, for playing it
-  back in the game.
 - **UCLs** tab: featured levels from the level server, or open any level by its 6-character share
   code. Downloaded levels still open offline.
 
