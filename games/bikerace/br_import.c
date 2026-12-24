@@ -2143,7 +2143,7 @@ typedef struct {
 
 #define BR_LEVEL_CODE_ERROR                                                                                    \
   "This APK's levels could not be read: its level code was not found. The track import needs Bike Race 8.32.0 " \
-  "or newer. To use bikes from an older version or a mod, import one of those first, then use Add bikes from APK."
+  "to " BR_NEWEST_VERSION ". To use bikes from an older version or a mod, import one of those first, then use Add bikes from APK."
 
 static method *method_by_name(cls *c, const char *name, const char *params) {
   for (cls *k = c; k; k = k->super)
@@ -3946,9 +3946,90 @@ static bool session_open(apk_session *s, const char *const *paths, int path_coun
   return true;
 }
 
+/* The versionName in an APK's AndroidManifest.xml (Android's binary XML: a string pool, the attributes'
+ * resource ids, then the elements), ASCII only. False without one, as in a split's manifest. */
+static bool manifest_version(const uint8_t *d, size_t size, char *out, size_t out_size) {
+  const uint32_t version_name = 0x0101021c;
+  size_t pool = 0, pool_size = 0, ids = 0, id_count = 0;
+  if (size < 8 || rd16(d) != 0x0003) return false;
+  for (size_t at = 8; at + 8 <= size;) {
+    const uint32_t type = rd16(d + at), chunk = rd32(d + at + 4);
+    if (chunk < 8 || chunk > size - at) return false;
+    if (type == 0x0001 && !pool) {
+      if (chunk < 28) return false;
+      pool = at, pool_size = chunk;
+    } else if (type == 0x0180) {
+      ids = at + 8, id_count = (chunk - 8) / 4;
+    } else if (type == 0x0102) { /* the first element is <manifest> */
+      if (chunk < 36 || !pool) return false;
+      const size_t first = at + 16 + rd16(d + at + 24), step = rd16(d + at + 26), count = rd16(d + at + 28);
+      if (step < 20) return false;
+      for (size_t i = 0; i < count; ++i) {
+        const size_t a = first + i * step;
+        if (a + 20 > at + chunk) return false;
+        const uint32_t name = rd32(d + a + 4), text = rd32(d + a + 16);
+        if (name >= id_count || rd32(d + ids + name * 4) != version_name) continue;
+        if (d[a + 15] != 0x03 || text >= rd32(d + pool + 8)) return false; /* not a plain string */
+        const bool utf8 = (rd32(d + pool + 16) & 0x100) != 0;
+        if (28 + ((size_t)text + 1) * 4 > pool_size) return false;
+        size_t s = (size_t)rd32(d + pool + 20) + rd32(d + pool + 28 + (size_t)text * 4);
+        s += 2; /* the length: a version is short, so one u16, or in UTF-8 two bytes */
+        size_t n = 0;
+        for (; n + 1 < out_size && s + 2 <= pool_size; s += utf8 ? 1 : 2) {
+          const uint32_t c = utf8 ? d[pool + s] : rd16(d + pool + s);
+          if (c < 0x20 || c > 0x7e) break;
+          out[n++] = (char)c;
+        }
+        out[n] = '\0';
+        return n > 0;
+      }
+      return false;
+    }
+    at += chunk;
+  }
+  return false;
+}
+
+/* The game's version ("8.33.0"), from whichever of the APKs says it; "" when none does. */
+static void read_version(zip *zips, int zn, char *version, size_t version_size) {
+  version[0] = '\0';
+  for (int z = 0; z < zn && !version[0]; ++z) {
+    const zip_entry *e = zip_find(&zips[z], "AndroidManifest.xml");
+    size_t size = 0;
+    uint8_t *d = e ? zip_read(&zips[z], e, &size) : NULL;
+    if (d && !manifest_version(d, size, version, version_size)) version[0] = '\0';
+    free(d);
+  }
+}
+
+static bool version_newer(const char *version, const char *than) {
+  int a[3] = {0}, b[3] = {0};
+  sscanf(version, "%d.%d.%d", &a[0], &a[1], &a[2]);
+  sscanf(than, "%d.%d.%d", &b[0], &b[1], &b[2]);
+  for (int i = 0; i < 3; ++i)
+    if (a[i] != b[i]) return a[i] > b[i];
+  return false;
+}
+
+/* apk_version.txt: what the imported game's version is. Gone when the APK does not say. */
+static void write_version(const char *version, const char *out_dir) {
+  char path[1200];
+  snprintf(path, sizeof path, "%s/apk_version.txt", out_dir);
+  if (!version[0] || !write_bytes(path, (const uint8_t *)version, strlen(version))) remove(path);
+}
+
 int br_import_apks(const char *const *paths, int path_count, const char *out_dir, const br_import_options *options, char *error, size_t error_size) {
   apk_session *s = (apk_session *)zalloc(sizeof *s);
   if (!session_open(s, paths, path_count, options, error, error_size)) {
+    free(s);
+    return -1;
+  }
+  char version[64];
+  read_version(s->zips, s->zn, version, sizeof version);
+  if (version_newer(version, BR_NEWEST_VERSION)) {
+    snprintf(error, error_size, "That APK is Bike Race %s. The newest version that works here is " BR_NEWEST_VERSION
+             ": newer ones may have physics changes FrameTee does not have yet.", version);
+    session_close(s);
     free(s);
     return -1;
   }
@@ -3959,6 +4040,7 @@ int br_import_apks(const char *const *paths, int path_count, const char *out_dir
     snprintf(error, error_size, "%s", warn);
   } else {
     if (warn[0] && error) snprintf(error, error_size, "%s", warn);
+    write_version(version, out_dir);
     if (options && options->progress) options->progress(options->user, 0.97f, "Thumbnail");
     size_t isz;
     uint8_t *icon = find_icon(s->zips, s->zn, &isz);

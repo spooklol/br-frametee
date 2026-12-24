@@ -717,13 +717,22 @@ void br_track_free(br_track *track) {
 
 /* ---- spawn ------------------------------------------------------------------- */
 
-float br_tilt_from_degrees(float degrees) {
+static bool g_tilt_rounding = false;
+
+void br_set_tilt_rounding(bool on) { g_tilt_rounding = on; }
+bool br_tilt_rounding(void) { return g_tilt_rounding; }
+
+float br_tilt_convert(float degrees, bool rounded) {
   const double radians = (double)degrees * (3.141592653589793 / 180.0);
   float tilt = (float)sin(radians);
   if (tilt > 0.5f) tilt = 0.5f;
   else if (tilt < -0.5f) tilt = -0.5f;
+  /* Java's Math.round(float): the nearest integer, a half going up (exact in double) */
+  if (rounded) tilt = (float)floor((double)(tilt * 4096.0f) + 0.5) / 4096.0f;
   return tilt;
 }
+
+float br_tilt_from_degrees(float degrees) { return br_tilt_convert(degrees, g_tilt_rounding); }
 
 static bool g_hanging_fix = false; /* the game's own default, when the remote setting is not fetched */
 

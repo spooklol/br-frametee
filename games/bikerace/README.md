@@ -63,7 +63,8 @@ When a map opens, the view starts where the game starts a level, in any camera m
 | tilt     | float | device tilt angle in degrees, `+` tilts left (front wheel up) |
 
 The game turns tilt into `clamp(sin(angle), -0.5, 0.5)`, so anything beyond about ±30° saturates,
-and tilt is kept within ±30°.
+and tilt is kept within ±30°. Since 8.33.0 it then rounds the value to the nearest 1/4096, and so does
+a project made with 8.33.0 or newer (see **Tilt precision**).
 Default keys: D = throttle, A = brake (both held while the key is down); K = tilt left by 30,
 L = tilt right by 30, `;` = tilt left by 5, `'` = tilt right by 5 (each press nudges the tilt, which
 then holds until the next press). None of them clash with the editor's own default shortcuts.
@@ -267,7 +268,8 @@ not by its obfuscated names, so it works with any version of the game and with m
 
 `BR_BIKE_TRACE=1` logs what the scan found (class, fields, tables) and what failed.
 
-**Importing.** The track import needs Bike Race 8.32.0 or newer and writes the full bike list. **Add bikes from APK...** (start screen) then takes an
+**Importing.** The track import takes Bike Race 8.32.0 to 8.34.2 (`BR_NEWEST_VERSION` in
+`br_import.h`: a newer game may ride differently, so raise it only once its physics were checked) and writes the full bike list. **Add bikes from APK...** (start screen) then takes an
 APK of any version or a mod and appends every bike that looks new: stats, layout or art unlike every
 bike already listed. Nothing is replaced: a mod that changes a bike under its old id (most do) gives
 a new entry with the name the mod gives it and the APK file after it, such as `Vortex Bike (vortex)`
@@ -312,6 +314,15 @@ from the x-bucket at the first body mass) gets its wheels swapped and its rider 
 midpoint. It is a project setting, the **Ghost hanging fix** checkbox at the bottom of the **Bike Race
 Player** panel: off by default (the game's own default when the remote setting is not fetched, and
 what the live game seems to do), saved with the project (project data version 4 keeps it). The timer is the bike's last field (`hang_time`); worlds saved without it still load.
+
+**Tilt precision.** 8.33.0 and newer round the tilt to 1/4096 (`Ca/B.B`), 8.32.0 does not, and a run
+made one way rides differently the other way. The import keeps the APK's version in `apk_version.txt`
+(without one, a Doorbuster brake of 24 means 8.33.0 or newer). New projects ride as that version does,
+and project data version 9 keeps the version: a `.tasp` only opens with the exact version it was made
+with. Older projects do not say, so they go by the tilt: they count as made without rounding, unless
+their tilts are all steps of 1/4096, which opens with any version; saving one makes it one for the
+imported version. Runs from the
+command line (`--check-finish`, `--render-video`) are not refused: they ride as the project was made.
 
 A track's bike is part of its starting state. In the **Bike Race Player** panel's **Starting state**,
 click a bike in the list (**Vanilla** lists the game's bikes by their game bike type, unused types

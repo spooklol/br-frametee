@@ -1730,6 +1730,28 @@ static void render_backend_switch_message(ui_handler_t *ui) {
   igEndPopup();
 }
 
+// Why a project did not open. True while it is up: the start screen waits behind it.
+static bool render_open_refused_message(ui_handler_t *ui) {
+  if (!ui->open_refused_message[0]) return false;
+  const char *popup_id = "Can't open this project";
+  if (!igIsPopupOpen_Str(popup_id, ImGuiPopupFlags_None)) igOpenPopup_Str(popup_id, ImGuiPopupFlags_None);
+  ImGuiViewport *viewport = igGetMainViewport();
+  igSetNextWindowPos((ImVec2){viewport->WorkPos.x + viewport->WorkSize.x * 0.5f, viewport->WorkPos.y + viewport->WorkSize.y * 0.5f},
+                     ImGuiCond_Appearing, (ImVec2){0.5f, 0.5f});
+  if (!igBeginPopupModal(popup_id, NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) return true;
+  const float dpi = gfx_get_ui_scale();
+  igPushTextWrapPos(420.0f * dpi);
+  igTextUnformatted(ui->open_refused_message, NULL);
+  igPopTextWrapPos();
+  igSpacing();
+  if (igButton("OK", (ImVec2){110.0f * dpi, 0.0f})) {
+    ui->open_refused_message[0] = '\0';
+    igCloseCurrentPopup();
+  }
+  igEndPopup();
+  return true;
+}
+
 static void render_unsaved_prompt(ui_handler_t *ui) {
   const char *popup_id = "Unsaved Changes##PendingAction";
 
@@ -2423,12 +2445,13 @@ void ui_render(ui_handler_t *ui) {
   // the interface down as much as up.
   render_unsaved_prompt(ui);
   render_backend_switch_message(ui);
+  const bool open_refused = render_open_refused_message(ui);
   recording_import_render(ui);
 
   // with nothing loaded the splash is the only thing to show, otherwise it is up because
   // "New Project" raised it and the user can still dismiss it. A demo being imported from it is
   // the exception: it brings its level once it is imported.
-  if ((ui->gfx_handler->level == NULL && !recording_import_active()) || ui->show_splash) {
+  if (!open_refused && ((ui->gfx_handler->level == NULL && !recording_import_active()) || ui->show_splash)) {
     render_splash_screen(ui);
   }
   render_file_dialog_note();

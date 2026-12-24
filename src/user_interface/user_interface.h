@@ -148,6 +148,8 @@ struct ui_handler_t {
   char backend_switch_message[2048];
   bool backend_switch_failed;
   bool show_backend_switch_message;
+  // Why the game would not open a project, shown until dismissed.
+  char open_refused_message[512];
 };
 
 // `intra` is the interpolation between the previous tick and the current one,

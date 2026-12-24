@@ -185,7 +185,14 @@ typedef struct br_bike {
 void br_set_hanging_fix(bool on);
 bool br_hanging_fix(void);
 
-/* Converts a device tilt angle in degrees to the game's clamped tilt value. */
+/* The game rounds the clamped tilt to the nearest 1/4096 since 8.33.0 (Ca/B.B there: Math.round(tilt * 4096) / 4096);
+ * before, it used it as it is. Off by default. */
+void br_set_tilt_rounding(bool on);
+bool br_tilt_rounding(void);
+
+/* Converts a device tilt angle in degrees to the game's clamped tilt value, rounded or not. */
+float br_tilt_convert(float degrees, bool rounded);
+/* The same as br_set_tilt_rounding has it. */
 float br_tilt_from_degrees(float degrees);
 
 bool br_track_load(br_track *track, const uint8_t *data, size_t size);

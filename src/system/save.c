@@ -1708,10 +1708,59 @@ static void restore_camera(ui_handler_t *ui, const project_document_t *document)
 // Reads the project at `path` into the active game. `session`: it is moved there from another backend
 // of its game, or put back after that failed (switch_project_backend), and keeps what the session held
 // (project_session_t) and its undo history; the caller owns where it is saved.
+extern bool g_is_headless;
+extern bool g_is_render_worker;
+extern bool g_hide_render_window; // --render-video
+
+// A game may turn down a project it could read (Bike Race: one made for a version of the game that rides
+// differently from the imported one). Asked only when somebody opens it to work on: a run from the
+// command line replays the project as it was made.
+static bool game_refuses_project(ui_handler_t *ui, const char *path, const project_document_t *document) {
+  typedef bool (*refused_fn)(const void *, size_t, const void *const *, const uint32_t *, uint32_t, char *, size_t);
+  if (g_is_headless || g_is_render_worker || g_hide_render_window) return false;
+  const game_host_t *host = &ui->gfx_handler->game_host;
+  void *handle = host->active >= 0 ? host->slots[host->active].handle : NULL;
+  refused_fn refused = handle ? (refused_fn)(void (*)(void))fs_get_symbol(handle, "br_edit_project_refused") : NULL;
+  if (!refused) return false;
+
+  uint32_t lists = 0;
+  for (int t = 0; t < document->track_count; ++t) lists += (uint32_t)document->tracks[t].snippet_count;
+  const void **inputs = calloc((size_t)lists + 1, sizeof(*inputs));
+  uint32_t *counts = calloc((size_t)lists + 1, sizeof(*counts));
+  // The records are stored in the file one after the other and in memory in slots of a fixed size.
+  const uint32_t record = document->input_record_size;
+  bool ok = inputs && counts, no = false;
+  uint32_t n = 0;
+  for (int t = 0; ok && t < document->track_count; ++t) {
+    for (int s = 0; ok && s < document->tracks[t].snippet_count; ++s) {
+      const input_snippet_t *snippet = &document->tracks[t].snippets[s];
+      if (!snippet->inputs || snippet->source_count <= 0) continue;
+      uint8_t *packed = malloc((size_t)snippet->source_count * record);
+      if (!(ok = packed != NULL)) break;
+      for (int i = 0; i < snippet->source_count; ++i) memcpy(packed + (size_t)i * record, snippet->inputs[i].bytes, record);
+      inputs[n] = packed;
+      counts[n++] = (uint32_t)snippet->source_count;
+    }
+  }
+  if (ok) {
+    no = refused(document->project_data, document->project_size, inputs, counts, n, ui->open_refused_message,
+                 sizeof(ui->open_refused_message));
+    if (no) log_warn(LOG_SOURCE, "'%s' was not opened: %s", path, ui->open_refused_message);
+  }
+  for (uint32_t i = 0; i < n; ++i) free((void *)inputs[i]);
+  free(inputs);
+  free(counts);
+  return no;
+}
+
 static bool load_project_document(ui_handler_t *ui, const char *path, const project_session_t *session) {
   const bool converting = session != NULL;
   project_document_t document;
   if (!read_project_file(ui, path, &document, true, converting)) return false;
+  if (!converting && game_refuses_project(ui, path, &document)) {
+    project_document_free(&document);
+    return false;
+  }
 
   game_host_t *host = &ui->gfx_handler->game_host;
   // (a game without variants has none: NULL)
@@ -2063,10 +2112,13 @@ bool import_project_as_group(ui_handler_t *ui, const char *path) {
       !game_host_ready(&ui->gfx_handler->game_host) || ui->timeline.recording)
     return false;
   project_document_t document;
-  // Import only needs portable timeline data. The source level, game-owned
-  // project state and serialized worlds are validated and skipped by the reader
-  // rather than allocated, loaded or compared with the active session.
-  if (!read_project_file(ui, path, &document, false, false)) return false;
+  // Import only needs portable timeline data: the source level, game-owned project state and
+  // serialized worlds are read only for the game to say whether its runs fit this session.
+  if (!read_project_file(ui, path, &document, true, false)) return false;
+  if (game_refuses_project(ui, path, &document)) {
+    project_document_free(&document);
+    return false;
+  }
 
   timeline_state_t *timeline = &ui->timeline;
   const int original_group_count = timeline->group_count;

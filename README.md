@@ -12,7 +12,7 @@ For a full overview, look at the original repo.
 
 ## Getting started
 
-1. Get a vanilla Bike Race APK (**8.32.0 or newer**)
+1. Get a vanilla Bike Race APK (**8.32.0 to 8.34.2**)
 2. Start FrameTee-BR, pick Bike Race, and drop the APK onto the window (or click **Choose APK...**).
    The import takes a few seconds.
 3. Pick a level from the **Tracks** tab, or a user created level from the **UCLs** tab.

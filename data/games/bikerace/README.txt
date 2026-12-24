@@ -30,5 +30,9 @@ The import writes:
     ...
     data/games/bikerace/thumbnail.png
 
-After a game update, drop the new APK again (or use Bike Race > Import tracks
-from APK...).
+Bike Race 8.32.0 to 8.34.2 can be imported. Newer versions are refused until
+their physics are known. To change versions, drop the other APK on the start
+screen (or use "Import tracks from APK..." there).
+
+A TAS only opens with the exact game version it was made with. Older TASes do
+not say theirs: most of them need 8.32.0.

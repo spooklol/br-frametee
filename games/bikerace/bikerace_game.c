@@ -619,6 +619,44 @@ static void bike_code_label(int32_t index, char *out, size_t size) {
   else snprintf(out, size, "%d", code);
 }
 
+/* The imported game's version ("8.33.0"), "" when not known, and whether that game rounds the tilt
+ * (br_set_tilt_rounding). A new project rides as the imported game does; a saved one keeps its own. */
+static char g_apk_version[64];
+static bool g_apk_rounds_tilt;
+static bool g_project_tilt; /* a project's data was just read: the level opening next is its own */
+static bool g_project_fits; /* br_edit_project_refused: the project opening next may ride as the imported game */
+#define BR_VERSION_SIZE 24
+static char g_project_version[BR_VERSION_SIZE]; /* the game version the open project is for, "" when not known */
+
+static void load_apk_version(const ft_engine_api *engine) {
+  char path[1024];
+  g_apk_version[0] = '\0';
+  engine->resolve_data_path("apk_version.txt", path, sizeof(path));
+  void *data = NULL;
+  size_t size = 0;
+  if (engine->read_file(path, &data, &size) && data)
+    snprintf(g_apk_version, sizeof(g_apk_version), "%.*s", (int)(size < 63 ? size : 63), (const char *)data);
+  if (data) engine->free_file_data(data);
+  int major = 0, minor = 0;
+  if (sscanf(g_apk_version, "%d.%d", &major, &minor) == 2) {
+    g_apk_rounds_tilt = major > 8 || (major == 8 && minor >= 33);
+    return;
+  }
+  /* Imported before the version was kept: 8.33.0 is also what raised the Doorbuster's brake from 12 to 24. */
+  const int32_t doorbuster = bike_vanilla_index(91);
+  g_apk_rounds_tilt = br_bikes_imported() && doorbuster >= 0 && br_bike_get(doorbuster)->brake == 24.f;
+}
+
+/* A level opened: a new project's takes the imported game's tilt. */
+static void level_opened(ft_game *game, ft_level *level) {
+  game->current_level = level, ++g_level_opens;
+  if (!g_project_tilt) {
+    br_set_tilt_rounding(g_apk_rounds_tilt);
+    snprintf(g_project_version, sizeof(g_project_version), "%.23s", g_apk_version);
+  }
+  g_project_tilt = false;
+}
+
 /* Reads bikes.txt and puts its bikes in use; without one, the built-in table is used. */
 static void load_bikes(const ft_engine_api *engine) {
   br_bikes_set(NULL, 0);
@@ -1116,6 +1154,7 @@ static void load_index(const ft_engine_api *engine) {
   if (g_index_count >= 0 || !engine) return;
   g_index_count = 0;
   load_bikes(engine); /* the import writes bikes.txt next to the tracks */
+  load_apk_version(engine);
   /* index.txt is the APK import's list; extra_index.txt lists worlds from elsewhere (world 27 from Bike
    * Race Plus, see tools/plus_world.py), which a re-import leaves alone. A world the APK has too is the
    * APK's: its extra entries are skipped. */
@@ -1499,7 +1538,7 @@ static ft_level *level_load_blank(ft_game *game) {
   if (!level) return NULL;
   snprintf(level->name, sizeof(level->name), "Blank level");
   level_visual_load(game->engine, level);
-  game->current_level = level, ++g_level_opens;
+  level_opened(game, level);
   return level;
 }
 
@@ -1538,7 +1577,7 @@ static ft_level *level_load_path(ft_game *game, const char *path, const char *va
   if (level) level_name_ucl(api, level);
   if (level) {
     level_visual_load(api, level);
-    game->current_level = level, ++g_level_opens;
+    level_opened(game, level);
   }
   return level;
 }
@@ -1557,7 +1596,7 @@ static ft_level *level_load_memory(ft_game *game, const void *data, size_t size,
   if (level && game) {
     level_name_ucl(game->engine, level); /* a UCL keeps its name in a project too */
     level_visual_load(game->engine, level);
-    game->current_level = level, ++g_level_opens;
+    level_opened(game, level);
   }
   return level;
 }
@@ -3851,7 +3890,9 @@ static void game_destroy(ft_game *game) {
  * at the end; a project from before it rides without the fix, as the game did then. Version 5 is the same
  * layout with the offline bikes in custom slots 1-3: the saved custom bikes start at slot 4 (before, at 1).
  * Version 6 is the same with the Phase Monster Plane bike in slot 4: they start at slot 5. Version 7 adds the
- * Phase Magnet Plane bike in slot 5: they start at slot 6. */
+ * Phase Magnet Plane bike in slot 5: they start at slot 6. Version 8 adds u8 tilt rounding (br_set_tilt_rounding)
+ * at the end; a project from before it was made without.
+ * Version 9 adds the game version it was made with, 24 bytes padded with zeros, at the end. */
 
 #define BR_MAX_TRACK_BIKES 256
 
@@ -3921,7 +3962,7 @@ static void put_bike_stats(byte_writer *w, const br_bike_params *b) {
 static size_t project_save(ft_game *game, void *out, size_t out_size) {
   byte_writer w = {(uint8_t *)out, 0, out ? out_size : 0};
   put(&w, "BRPJ", 4);
-  put_u32(&w, 7);
+  put_u32(&w, 9);
   const ft_engine_api *api = game ? game->engine : NULL;
   uint32_t count = 0;
   const size_t count_at = w.size;
@@ -3954,6 +3995,11 @@ static size_t project_save(ft_game *game, void *out, size_t out_size) {
   }
   const uint8_t hanging_fix = br_hanging_fix();
   put(&w, &hanging_fix, 1);
+  const uint8_t tilt_rounding = br_tilt_rounding();
+  put(&w, &tilt_rounding, 1);
+  char made_with[BR_VERSION_SIZE] = {0};
+  snprintf(made_with, sizeof(made_with), "%s", g_project_version);
+  put(&w, made_with, sizeof(made_with));
   if (out && w.size > out_size) return 0;
   return w.size;
 }
@@ -4035,12 +4081,17 @@ static bool project_load(ft_game *game, const void *data, size_t size) {
   br_custom_reset(); /* custom bikes belong to the project */
   g_custom_shift = 0;
   br_set_hanging_fix(false); /* off unless ticked: the game's own default for the remote setting */
+  const bool fits = g_project_fits;
+  g_project_fits = false;
+  g_project_tilt = true;
+  br_set_tilt_rounding(fits && g_apk_rounds_tilt);
+  snprintf(g_project_version, sizeof(g_project_version), "%.23s", fits ? g_apk_version : "");
   if (!data || size < 8 || memcmp(data, "BRPJ", 4) != 0) return false;
   byte_reader r = {(const uint8_t *)data + 4, (const uint8_t *)data + size, true};
   const uint32_t version = take_u32(&r);
   if (version < 4) br_set_hanging_fix(false); /* saved before 8.33.0 */
   if (version == 1) return true; /* saved before bikes were kept: nothing to check */
-  if (version < 2 || version > 7) return false;
+  if (version < 2 || version > 9) return false;
   /* saved before fixed bikes were added: its own custom bikes (from slot 1 before version 5, 4 in version 5,
    * 5 in version 6) move up to slot BR_CUSTOM_FIXED */
   g_custom_from = version < 5 ? 1 : version == 5 ? 4 : version == 6 ? 5 : BR_CUSTOM_FIXED;
@@ -4072,12 +4123,74 @@ static bool project_load(ft_game *game, const void *data, size_t size) {
     take(&r, &hanging_fix, 1);
     br_set_hanging_fix(hanging_fix != 0);
   }
+  if (version >= 8) {
+    uint8_t tilt_rounding = 0;
+    take(&r, &tilt_rounding, 1);
+    if (!fits) br_set_tilt_rounding(tilt_rounding != 0);
+  }
+  if (version >= 9) {
+    char made_with[BR_VERSION_SIZE];
+    take(&r, made_with, sizeof(made_with));
+    made_with[sizeof(made_with) - 1] = '\0';
+    if (!fits) snprintf(g_project_version, sizeof(g_project_version), "%s", made_with);
+  }
   if (!r.ok) {
     g_saved_bike_count = 0;
     br_custom_reset();
     return false;
   }
   g_bike_check_pending = g_saved_bike_count > 0;
+  return true;
+}
+
+/* Whether a project may open with the imported game, asked by the editor before it opens one for somebody
+ * to work on (not for runs from the command line, which replay it as it was made): only with the exact
+ * version it was made with. One from before the version was kept goes by its tilt: 8.33.0 and newer round
+ * it, and a run made without rides differently there. `inputs` are all of the project's input records, in
+ * `lists` lists; such a project whose tilts are all rounded ones, as the editor stores them (to 0.001
+ * degrees), opens with any version. Once saved it is for the version it was opened with. Returns true with
+ * the reason when the project may not open. */
+FT_GAME_EXPORT bool br_edit_project_refused(const void *data, size_t size, const void *const *inputs, const uint32_t *counts,
+                                            uint32_t lists, char *why, size_t why_size) {
+  g_project_fits = false;
+  if (g_edit_game) load_index(g_edit_game->engine); /* (the imported version, if nothing has read it yet) */
+  const uint8_t *p = (const uint8_t *)data;
+  uint32_t version = 0;
+  if (p && size >= 9 + BR_VERSION_SIZE && memcmp(p, "BRPJ", 4) == 0) memcpy(&version, p + 4, 4);
+  char yours[96];
+  if (g_apk_version[0]) snprintf(yours, sizeof(yours), "Your imported APK is %s.", g_apk_version);
+  else snprintf(yours, sizeof(yours), "The version of your imported APK is not known (it is %s 8.33.0).", g_apk_rounds_tilt ? "at least" : "older than");
+
+  if (version == 9 && p[size - BR_VERSION_SIZE]) {
+    char made_with[BR_VERSION_SIZE];
+    memcpy(made_with, p + size - BR_VERSION_SIZE, sizeof(made_with));
+    made_with[sizeof(made_with) - 1] = '\0';
+    if (strncmp(made_with, g_apk_version, sizeof(made_with) - 1) == 0) {
+      g_project_fits = true;
+      return false;
+    }
+    snprintf(why, why_size, "This TAS was made with Bike Race %s. %s\n\nTo make it work, remove the current APK and import one with the right version (%s).",
+             made_with, yours, made_with);
+    return true;
+  }
+
+  /* before version 8 no project was made with the rounding */
+  const bool rounded = version == 9 ? p[size - BR_VERSION_SIZE - 1] != 0 : version == 8 && p[size - 1] != 0;
+  bool fits = rounded == g_apk_rounds_tilt;
+  if (!fits) {
+    fits = true;
+    for (uint32_t i = 0; i < lists && fits; ++i)
+      for (uint32_t k = 0; k < counts[i] && fits; ++k) {
+        br_input_record rec;
+        memcpy(&rec, (const uint8_t *)inputs[i] + k * sizeof(rec), sizeof(rec));
+        const float exact = br_tilt_convert(rec.tilt_deg, false), stepped = br_tilt_convert(rec.tilt_deg, true);
+        fits = exact == stepped || (version < 8 && fabs(asin(exact) - asin(stepped)) <= 0.001 * (3.141592653589793 / 180.0));
+      }
+  }
+  g_project_fits = fits;
+  if (fits) return false;
+  snprintf(why, why_size, "This TAS was made with Bike Race %s. %s\n\nTo make it work, remove the current APK and import one with the right version (%s).",
+           rounded ? "8.33.0 or newer" : "8.32.0 or older", yours, rounded ? "8.33.0 or newer" : "8.32.0");
   return true;
 }
 
@@ -4630,13 +4743,14 @@ static void remove_imported(const ft_engine_api *engine) {
   int removed = clear_import_dir(path);
   snprintf(path, sizeof(path), "%s/bike_assets", g_data_dir);
   removed += clear_import_dir(path);
-  static const char *const files[] = {"bikes.txt", "thumbnail.png"};
+  static const char *const files[] = {"bikes.txt", "thumbnail.png", "apk_version.txt"};
   for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
     snprintf(path, sizeof(path), "%s/%s", g_data_dir, files[i]);
     if (remove(path) == 0) removed++;
   }
   bike_sprites_destroy(engine);
   load_bikes(engine); /* no bikes.txt: the built-in table */
+  load_apk_version(engine);
   reset_track_cache();
   g_import.state = IMPORT_IDLE;
   g_import.note[0] = '\0';
@@ -4739,7 +4853,7 @@ static void setup_panel(const ft_engine_api *engine) {
   igSpacing();
   igPushTextWrapPos(0.f);
   igTextColored((ImVec4_c){1.0f, 0.82f, 0.35f, 1.0f},
-                "The first import must be the unmodded game, Bike Race 8.32.0 or newer. Older versions and mods do not work here.");
+                "The first import must be the unmodded game, Bike Race 8.32.0 to " BR_NEWEST_VERSION ". Other versions and mods do not work here.");
   igTextDisabled("Once it is imported, use \"Add bikes from APK...\" on the start screen for bikes from any version or mod.");
   igPopTextWrapPos();
   igSpacing();
@@ -4752,7 +4866,7 @@ static void setup_panel(const ft_engine_api *engine) {
   const bool busy = g_import.state == IMPORT_RUNNING;
   ImDrawList_AddRectFilled(dl, lo, hi, rgba(0.13f, 0.15f, 0.18f, 1.f), 6.f, 0);
   ImDrawList_AddRect(dl, lo, hi, busy ? rgba(0.55f, 0.7f, 1.f, 1.f) : rgba(0.45f, 0.48f, 0.55f, 1.f), 6.f, 0, 1.5f);
-  const char *title = busy ? "Reading the game's levels..." : "Drop the Bike Race APK here (8.32.0 or newer)";
+  const char *title = busy ? "Reading the game's levels..." : "Drop the Bike Race APK here (8.32.0 to " BR_NEWEST_VERSION ")";
   const char *sub = busy ? "" : "base.apk, or a .apks / .xapk bundle";
   const ImVec2_c ts = igCalcTextSize(title, NULL, false, -1.f), ss = igCalcTextSize(sub, NULL, false, -1.f);
   ImDrawList_AddText_Vec2(dl, (ImVec2_c){lo.x + (width - ts.x) * 0.5f, lo.y + height * 0.5f - ts.y}, rgba(0.92f, 0.92f, 0.92f, 1.f), title, NULL);
@@ -4762,7 +4876,7 @@ static void setup_panel(const ft_engine_api *engine) {
 
   if (busy) igBeginDisabled(true);
   if (igButton("Choose APK...", (ImVec2_c){0.f, 0.f}) && engine->open_file_dialog)
-    engine->open_file_dialog("Bike Race APK (8.32.0 or newer)", "apk,apks,xapk", import_dialog_done, (void *)engine);
+    engine->open_file_dialog("Bike Race APK (8.32.0 to " BR_NEWEST_VERSION ")", "apk,apks,xapk", import_dialog_done, (void *)engine);
   if (busy) igEndDisabled();
   igSpacing();
   import_status();
@@ -4839,9 +4953,9 @@ static void splash(const ft_engine_api *engine, void **context, const ft_ui_fram
   const bool import_busy = g_import.state == IMPORT_RUNNING;
   if (import_busy) igBeginDisabled(true);
   if (igButton("Import tracks from APK...", (ImVec2_c){0.f, 0.f}) && engine->open_file_dialog)
-    engine->open_file_dialog("Bike Race APK (8.32.0 or newer)", "apk,apks,xapk", import_dialog_done, (void *)engine);
+    engine->open_file_dialog("Bike Race APK (8.32.0 to " BR_NEWEST_VERSION ")", "apk,apks,xapk", import_dialog_done, (void *)engine);
   if (igIsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-    igSetTooltip("Refresh tracks, art and bikes from Bike Race 8.32.0 or newer. This also removes the bikes added\n"
+    igSetTooltip("Refresh tracks, art and bikes from Bike Race 8.32.0 to " BR_NEWEST_VERSION ". This also removes the bikes added\n"
                  "from other APKs; add them again afterwards if you want them.");
   igSameLine(0.f, 8.f);
   if (igButton("Add bikes from APK...", (ImVec2_c){0.f, 0.f}) && engine->open_file_dialog)
@@ -4854,6 +4968,9 @@ static void splash(const ft_engine_api *engine, void **context, const ft_ui_fram
   if (import_busy) igEndDisabled();
   igSameLine(0.f, 12.f);
   igTextDisabled("%d bikes (%s).", br_bike_count(), br_bikes_imported() ? "from your APKs" : "built-in table");
+  if (igIsItemHovered(0))
+    igSetTooltip("Bike Race %s: tilt is %s.\nOnly TASes made with this version open.", g_apk_version[0] ? g_apk_version : g_apk_rounds_tilt ? "8.33.0 or newer" : "before 8.33.0",
+                 g_apk_rounds_tilt ? "rounded to 1/4096, as the game does since 8.33.0" : "not rounded, as in the game before 8.33.0");
   if (g_import.state != IMPORT_IDLE) import_status();
   igSpacing();
 
@@ -5127,6 +5244,8 @@ static bool project_file_name(ft_game *game, char *out, size_t out_size) {
  * bike number BR_CUSTOM_INDEX + k, slot 0 the phase test bike, 1-3 the offline Magnet, Monster and Plane. */
 FT_GAME_EXPORT int32_t br_edit_custom_count(void) { return br_custom_count(); }
 FT_GAME_EXPORT const br_bike_params *br_edit_custom_get(int32_t k) { return br_custom_get(k); }
+/* Whether the project rounds the tilt (8.33.0 and newer), for plugins with their own copy of br_sim. */
+FT_GAME_EXPORT bool br_edit_tilt_rounding(void) { return br_tilt_rounding(); }
 /* The project's ghost hanging fix setting, for plugins with their own copy of br_sim. */
 FT_GAME_EXPORT bool br_edit_hanging_fix(void) { return br_hanging_fix(); }
 
