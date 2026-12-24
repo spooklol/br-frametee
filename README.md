@@ -4,7 +4,7 @@ A TAS editor for Bike Race by spooklol, built on [FrameTee](https://github.com/T
 
 It's based on the Android version of Bike Race and supports all main and modded bikes and levels.
 
-It also supports UCLs (user created levels): every UCL map on the breaddev server can be opened in FrameTee and ridden with all bikes, including almost all bikes from modded versions of the game added with apks.
+It supports any UCLs from the breaddev server or main server, including *almost* all bikes from modded versions of the game added with apks.
 
 For a full overview, look at the original repo.
 
@@ -12,12 +12,11 @@ For a full overview, look at the original repo.
 
 ## Getting started
 
-1. Get the Bike Race APK (**8.32.0 or newer**) from your own phone (the start screen explains how, with an APK
-   extractor app or `adb`). FrameTee-BR ships no game files: it reads the levels, bikes and art from
-   your copy of the game.
+1. Get a vanilla Bike Race APK (**8.32.0 or newer**)
 2. Start FrameTee-BR, pick Bike Race, and drop the APK onto the window (or click **Choose APK...**).
    The import takes a few seconds.
 3. Pick a level from the **Tracks** tab, or a user created level from the **UCLs** tab.
+4. Choose any bike in the "Bike Race Player" tab
 
 Bikes from other versions of the game and from mods can be added afterwards with **Add bikes from
 APK...**; they go at the end of the bike list.
@@ -26,6 +25,8 @@ APK...**; they go at the end of the bike list.
 
 Each track's inputs are throttle, brake and tilt, one set per tick at 60 ticks per second, the game's
 own frame rate. Record them live or edit them on the timeline.
+
+### Bike race controls:
 
 | Key | Input |
 |-----|-------|
