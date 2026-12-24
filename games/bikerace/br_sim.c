@@ -1306,14 +1306,14 @@ static void frame_end(br_bike *bike, const br_track *track, const br_bike_params
  * each number comes from the same float operations in the same order. What it saves is
  *   - work whose result cannot change: a line's length, direction and normal are computed once per track, the
  *     spring lengths once per frame, and the masses (all exactly 1) are never multiplied or divided by;
- *   - waiting: the three frame springs' lengths depend on positions only, so they are computed side by side
- *     (SSE2) while the velocities, which really depend on each other, go one after the other;
+ *   - waiting: what depends on positions only (the springs' lengths, where a wheel touches a line, every division
+ *     but one) is computed side by side (SSE2) while the velocities, which really depend on each other, go one after
+ *     the other through additions and multiplications alone;
  *   - looking at lines that cannot matter: a small map of the track tells which lines reach a spot.
  *
  * Whatever is not plain is left to the code above: quick_frame changes nothing and returns false, and
- * br_frame steps the frame the long way. That is so for tuned custom bikes, the hanging fix, a bike that has
- * crashed, and any frame that meets a zero length or a number that is not finite. A change to the physics above
- * has to be made here too. */
+ * br_frame steps the frame the long way. That is so for tuned custom bikes, a bike that has crashed, and any frame
+ * that meets a zero length or a number that is not finite. A change to the physics above has to be made here too. */
 #if defined(__SSE2__) || defined(_M_X64)
 #define BR_QUICK 1
 #include <emmintrin.h>
@@ -1325,9 +1325,11 @@ static void frame_end(br_bike *bike, const br_track *track, const br_bike_params
 
 #if defined(_MSC_VER) && !defined(__clang__)
 #define QUICK_INLINE static __forceinline
+#define QUICK_APART __declspec(noinline)
 #define QUICK_RARE(x) (x)
 #else
 #define QUICK_INLINE static inline __attribute__((always_inline))
+#define QUICK_APART __attribute__((noinline))
 #define QUICK_RARE(x) __builtin_expect(!!(x), 0)
 #endif
 
@@ -1486,12 +1488,17 @@ static void quick_box(const br_seg *s, float margin, float out[4]) {
   out[3] = s->a.y < s->b.y ? s->b.y + margin : s->a.y + margin;
 }
 
+typedef bool (*quick_fn)(br_bike *bike, const br_track *track, const br_input *input, const br_bike_params *p);
+static const quick_fn *g_quick; /* the frame functions for this processor, one per ability */
+static const quick_fn *quick_pick(void);
+
 /* NULL when the track is out of the ordinary or memory ran out: every frame is then stepped the long way. */
 static struct br_quick *quick_build(const br_track *t) {
   const double extent = fmax(fmax(fabs((double)t->min.x), fabs((double)t->max.x)), fmax(fabs((double)t->min.y), fabs((double)t->max.y)));
   if (t->seg_count <= 0 || t->bound_count < 2 || !(extent < 50000.0)) return NULL;
   const br_vec quarter = rotate_quarter((br_vec){0.0f, 1.0f}); /* also readies its constants */
   if (quarter.x != -1.0f || g_rot_sin != 1.0f) return NULL;    /* quick_frame leaves out * 1 */
+  if (!g_quick) g_quick = quick_pick();
   struct br_quick *q = (struct br_quick *)calloc(1, sizeof(*q));
   if (!q) return NULL;
   q->line = (quick_line *)malloc(sizeof(quick_line) * (size_t)t->seg_count);
@@ -1565,8 +1572,11 @@ QUICK_INLINE const int32_t *quick_near(const struct br_quick *q, const quick_map
 enum { PUSH_NONE, PUSH_DRIVE, PUSH_BACK, PUSH_BRAKE }; /* what the contact does along the line */
 
 typedef struct quick_wheel {
-  float x, y, vx, vy, spin;
+  __m128 at, v;    /* position and velocity: x, y in the lower half (the upper half is not used) */
+  __m128 rolled_v, rolled_r; /* at the last line touched: the velocity, and the way from it to the wheel */
+  float gap2, spin;
   bool down;
+  bool rolls;      /* touched a line this substep */
   float radius;
   float best; /* the hardest press this substep, and the line it came from (-1: none); kept for the monster and the plane */
   int32_t line;
@@ -1574,72 +1584,6 @@ typedef struct quick_wheel {
 
 /* What a bike does beyond the game's own physics. Each mix gets its own copy of the step, so none pays for another. */
 enum { WITH_MAGNET = 1, WITH_MONSTER = 2, WITH_PLANE = 4 };
-
-/* contact(), for untuned bikes and line `id`. False when it would divide by zero. */
-QUICK_INLINE bool quick_contact(quick_wheel *w, const quick_line *l, int32_t id, const float box[4], int push, const br_bike_params *p,
-                                float dt, const int with) {
-  const float radius = with & (WITH_MONSTER | WITH_PLANE) ? w->radius : 0.1f;
-  const float reach = with & (WITH_MONSTER | WITH_PLANE) ? radius * radius : 0.010000001f;
-  const __m128 at = _mm_setr_ps(w->x, w->y, w->x, w->y);
-  if (_mm_movemask_ps(_mm_cmpge_ps(at, _mm_loadu_ps(box))) != 3) return true; /* past left and top, not right or bottom */
-
-  /* closest point */
-  const float bx = w->x - l->bx, by = w->y - l->by, fx = w->x - l->ax, fy = w->y - l->ay;
-  const float past = (l->ey * by) + (l->ex * bx), from = (l->ey * fy) + (l->ex * fx);
-  float tx, ty;
-  if (from * past < 0.0f) {
-    const float s = (fy * l->dy) + (fx * l->dx);
-    tx = (l->dx * s) + l->ax;
-    ty = (l->dy * s) + l->ay;
-  } else if (past > 0.0f) {
-    tx = l->bx, ty = l->by;
-  } else {
-    tx = l->ax, ty = l->ay;
-  }
-  const float rx = w->x - tx, ry = w->y - ty, gap2 = (ry * ry) + (rx * rx);
-  if (gap2 >= reach) return true;
-  if (QUICK_RARE(!(gap2 > 0.0f))) return false;
-
-  /* the ground spring, against the line's normal */
-  const float gap = sqrtf(gap2), ox = tx - w->x, oy = ty - w->y;
-  const float ratio = radius / gap, ux = ox / gap, uy = oy / gap;
-  const float closing = ((0.0f - w->vy) * uy) + ((0.0f - w->vx) * ux);
-  const float px = ((ox - (ox * ratio)) * -4900.0f) + ((ux * closing) * -112.0f);
-  const float py = ((oy - (oy * ratio)) * -4900.0f) + ((uy * closing) * -112.0f);
-  const float press2 = (py * py) + (px * px);
-  if (press2 > 0.0f) w->down = true;
-  float strength = 0.0f;
-  if (with & (WITH_MONSTER | WITH_PLANE)) {
-    strength = sqrtf(press2);
-    if (strength > 0.0f && (w->line < 0 || strength > w->best)) {
-      w->best = strength;
-      w->line = id;
-    }
-  }
-  const float press = (py * l->ny) + (px * l->nx);
-  float vx = w->vx - ((l->nx * press) * dt), vy = w->vy - ((l->ny * press) * dt);
-
-  if (push == PUSH_DRIVE || push == PUSH_BACK) {
-    const float speed = (l->ey * vy) + (l->ex * vx);
-    float accel = fabsf((speed * p->power) / l->length) < p->top_speed ? p->power / l->length : p->top_speed / fabsf(speed);
-    if ((l->ex * by) - (l->ey * bx) < 0.0f) accel = -accel;
-    if (push == PUSH_BACK) accel = -accel;
-    else if (with & WITH_MONSTER) accel = monster_climb(accel, l->ex, l->ey, speed, strength);
-    const float kick = accel * dt;
-    vx = vx + (l->ex * kick);
-    vy = vy + (l->ey * kick);
-  } else if (push == PUSH_BRAKE) {
-    const float hold = (p->brake / l->length) * dt, against = (l->ey * vy) + (l->ex * vx) <= 0.0f ? hold : -hold;
-    vx = vx + (l->ex * against);
-    vy = vy + (l->ey * against);
-  }
-  w->vx = vx;
-  w->vy = vy;
-  w->spin = (float)((double)(((vy * rx) - (vx * ry)) / gap2) * 57.29577951308232);
-  return true;
-}
-
-/* ---- the frame ------------------------------------------------------------------ */
 
 #define LANES(a, b, c, d) _mm_setr_ps((a), (b), (c), (d))
 
@@ -1652,8 +1596,118 @@ QUICK_INLINE float lane(__m128 v, const int k) {
   }
 }
 
+/* x + y of the lower pair, in both its places. */
+QUICK_INLINE __m128 both(__m128 v) { return _mm_add_ps(v, _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 2, 0, 1))); }
+
+/* Two floats as a pair. */
+QUICK_INLINE __m128 pair(const float *xy) { return _mm_castpd_ps(_mm_load_sd((const double *)(const void *)xy)); }
+QUICK_INLINE br_vec vec_of(__m128 v) { return (br_vec){lane(v, 0), lane(v, 1)}; }
+
+typedef struct quick_near_point {
+  __m128 along; /* ex ey dx dy */
+  __m128 far;   /* the point from the line's ends, a then b */
+  __m128 touch; /* the line's closest point (as a pair), */
+  __m128 r;     /* the point from there, */
+  __m128 gaps;  /* and the distance squared */
+} quick_near_point;
+
+/* closest_point(), without a branch. `at`: the point twice. */
+QUICK_INLINE quick_near_point quick_closest(__m128 at, const quick_line *l) {
+  const __m128 ends = _mm_loadu_ps(&l->ax), along = _mm_loadu_ps(&l->ex); /* ax ay bx by, ex ey dx dy */
+  const __m128 far = _mm_sub_ps(at, ends);
+  const __m128 e2 = _mm_mul_ps(_mm_movelh_ps(along, along), far);
+  const __m128 dots = _mm_add_ps(_mm_shuffle_ps(e2, e2, _MM_SHUFFLE(2, 3, 0, 1)), e2); /* from the start (0), past the end (2) */
+  const __m128 past = _mm_movehl_ps(dots, dots), dir = _mm_movehl_ps(along, along);
+  const __m128 d2 = _mm_mul_ps(dir, far), s = _mm_add_ss(_mm_shuffle_ps(d2, d2, _MM_SHUFFLE(1, 1, 1, 1)), d2);
+  const __m128 on = _mm_add_ps(_mm_mul_ps(dir, _mm_shuffle_ps(s, s, 0)), ends);
+  const __m128 touch = _mm_comilt_ss(_mm_mul_ss(dots, past), _mm_setzero_ps()) ? on : _mm_comigt_ss(past, _mm_setzero_ps()) ? _mm_movehl_ps(ends, ends) : ends;
+  const __m128 r = _mm_sub_ps(at, touch), rr = _mm_mul_ps(r, r);
+  const __m128 gaps = _mm_add_ss(_mm_shuffle_ps(rr, rr, _MM_SHUFFLE(1, 1, 1, 1)), rr);
+  return (quick_near_point){along, far, touch, r, gaps};
+}
+
+/* contact(), for untuned bikes and line `id`. False when it would divide by zero.
+ *
+ * What depends on the position alone (the touch point, the lengths, every division) is worked out first and without
+ * branches: it is ready by the time the springs have the velocity. The velocity then only goes through additions
+ * and multiplications. */
+QUICK_INLINE bool quick_contact(quick_wheel *w, const quick_line *l, int32_t id, const float box[4], int push, const br_bike_params *p,
+                                float dt, const int with) {
+  const float radius = with & (WITH_MONSTER | WITH_PLANE) ? w->radius : 0.1f;
+  const float reach = with & (WITH_MONSTER | WITH_PLANE) ? radius * radius : 0.010000001f;
+  const __m128 at = _mm_movelh_ps(w->at, w->at);
+  /* seg_box_contains: a point that touches is always in the box, 0.2 wide, but for the monster's wheels that is too close to call */
+  if ((with & WITH_MONSTER) && _mm_movemask_ps(_mm_cmpge_ps(at, _mm_loadu_ps(box))) != 3) return true;
+
+  const quick_near_point c = quick_closest(at, l);
+  const __m128 along = c.along, far = c.far, r = c.r, gaps = c.gaps;
+  const float gap2 = _mm_cvtss_f32(gaps);
+  if (gap2 >= reach) return true;
+  if (QUICK_RARE(!(gap2 > 0.0f))) return false;
+
+  /* one division for: the way to the touch point (unit), the spring's ratio, and the push along the line */
+  const __m128 o = _mm_sub_ps(c.touch, at);
+  const __m128 gap = _mm_sqrt_ss(gaps), gap_length = _mm_unpacklo_ps(gap, _mm_load_ss(&l->length));
+  const float force = push == PUSH_BRAKE ? p->brake : p->power;
+  const __m128 parts = _mm_div_ps(_mm_movelh_ps(o, _mm_setr_ps(radius, force, 0.0f, 0.0f)), _mm_movelh_ps(_mm_shuffle_ps(gap, gap, 0), gap_length));
+  const __m128 elastic = _mm_mul_ps(_mm_sub_ps(o, _mm_mul_ps(o, _mm_shuffle_ps(parts, parts, _MM_SHUFFLE(2, 2, 2, 2)))), _mm_set1_ps(-4900.0f));
+  /* the ground spring, against the line's normal. (The signs of its damping are taken out in pairs; that can only
+   * change the sign of a zero, and a velocity, never -0 after gravity, plus or minus any zero is itself.) */
+  const __m128 leaving = both(_mm_mul_ps(w->v, parts));
+  const __m128 force2 = _mm_add_ps(elastic, _mm_mul_ps(_mm_mul_ps(parts, leaving), _mm_set1_ps(112.0f)));
+  const float press2 = _mm_cvtss_f32(both(_mm_mul_ps(force2, force2)));
+  if (press2 > 0.0f) w->down = true;
+  float strength = 0.0f;
+  if (with & (WITH_MONSTER | WITH_PLANE)) {
+    strength = sqrtf(press2);
+    if (strength > 0.0f && (w->line < 0 || strength > w->best)) {
+      w->best = strength;
+      w->line = id;
+    }
+  }
+  const __m128 normal = pair(&l->nx), dts = _mm_set1_ps(dt);
+  __m128 v = _mm_sub_ps(w->v, _mm_mul_ps(_mm_mul_ps(normal, both(_mm_mul_ps(force2, normal))), dts));
+
+  if (push != PUSH_NONE) {
+    const float speed = _mm_cvtss_f32(both(_mm_mul_ps(along, v)));
+    __m128 accel = _mm_shuffle_ps(parts, parts, _MM_SHUFFLE(3, 3, 3, 3));
+    if (push == PUSH_BRAKE) {
+      const __m128 stop = _mm_mul_ps(accel, dts); /* against the way it goes */
+      v = _mm_add_ps(v, _mm_mul_ps(along, _mm_xor_ps(stop, _mm_andnot_ps(_mm_cmple_ps(_mm_set1_ps(speed), _mm_setzero_ps()), _mm_set1_ps(-0.0f)))));
+    } else {
+      /* |speed * power / length| < top speed; clear of the limit it is told without the division */
+      const float pull = fabsf(speed * p->power), cap = l->length * p->top_speed;
+      if (pull > cap * 1.00001f || (!(pull < cap * 0.99999f) && !(fabsf((speed * p->power) / l->length) < p->top_speed)))
+        accel = _mm_set1_ps(p->top_speed / fabsf(speed));
+      /* on the line's other side the other way: (ex * by) - (ey * bx) < 0 */
+      const __m128 cross = _mm_mul_ps(along, _mm_shuffle_ps(far, far, _MM_SHUFFLE(2, 3, 2, 3)));
+      const __m128 under = _mm_cmplt_ss(_mm_sub_ss(cross, _mm_shuffle_ps(cross, cross, _MM_SHUFFLE(1, 1, 1, 1))), _mm_setzero_ps());
+      accel = _mm_xor_ps(accel, _mm_and_ps(_mm_shuffle_ps(under, under, 0), _mm_set1_ps(-0.0f)));
+      if (push == PUSH_BACK) accel = _mm_xor_ps(accel, _mm_set1_ps(-0.0f));
+      else if (with & WITH_MONSTER) accel = _mm_set1_ps(monster_climb(_mm_cvtss_f32(accel), l->ex, l->ey, speed, strength));
+      v = _mm_add_ps(v, _mm_mul_ps(along, _mm_mul_ps(accel, dts)));
+    }
+  }
+  w->v = v;
+  /* the wheel's spin comes from the last line it touched: quick_spin works it out once all are done */
+  w->rolled_v = v;
+  w->rolled_r = r;
+  w->gap2 = gap2;
+  w->rolls = true;
+  return true;
+}
+
+QUICK_INLINE void quick_spin(quick_wheel *w) {
+  if (!w->rolls) return;
+  const __m128 turn = _mm_mul_ps(_mm_shuffle_ps(w->rolled_v, w->rolled_v, _MM_SHUFFLE(3, 2, 0, 1)), w->rolled_r); /* vy * rx, vx * ry */
+  w->spin = (float)((double)((lane(turn, 0) - lane(turn, 1)) / w->gap2) * 57.29577951308232);
+}
+
+/* ---- the frame ------------------------------------------------------------------ */
+
 /* magnet_pull for one wheel. */
-QUICK_INLINE void quick_pull(const struct br_quick *q, const br_track *t, float px, float py, float *vx, float *vy, float dt) {
+QUICK_INLINE __m128 quick_pull(const struct br_quick *q, const br_track *t, __m128 at, __m128 v, float dt) {
+  const float px = lane(at, 0), py = lane(at, 1);
   int32_t n;
   const int32_t *list = quick_near(q, &q->pull, t, px, py, &n);
   float best = 0.5184f, cx = 0.0f, cy = 0.0f;
@@ -1673,26 +1727,57 @@ QUICK_INLINE void quick_pull(const struct br_quick *q, const br_track *t, float 
   if (best < 0.5184f && best >= 1.0E-10f) {
     const float d = sqrtf(best);
     const float a = (magnet_accel(d) * dt) / d;
-    *vx = *vx + (cx * a);
-    *vy = *vy + (cy * a);
+    v = _mm_add_ps(v, _mm_mul_ps(_mm_setr_ps(cx, cy, 0.0f, 0.0f), _mm_set1_ps(a)));
   }
+  return v;
+}
+
+/* The bike's frame lines, head to front wheel and head to rear wheel, ready to be tested against lines. */
+typedef struct quick_frame_lines {
+  __m128 x, y;             /* head, front, rear */
+  __m128 wx, wy;           /* front, rear, front, rear: each frame line twice, for a line's start and its end */
+  __m128 along_x, along_y; /* head to those */
+} quick_frame_lines;
+
+QUICK_INLINE quick_frame_lines quick_frame_of(br_vec head, br_vec front, br_vec rear) {
+  quick_frame_lines f;
+  f.x = LANES(head.x, front.x, rear.x, 0.0f), f.y = LANES(head.y, front.y, rear.y, 0.0f);
+  f.wx = LANES(front.x, rear.x, front.x, rear.x), f.wy = LANES(front.y, rear.y, front.y, rear.y);
+  f.along_x = _mm_sub_ps(f.wx, _mm_set1_ps(head.x)), f.along_y = _mm_sub_ps(f.wy, _mm_set1_ps(head.y));
+  return f;
+}
+
+/* segments_cross for a line and both frame lines at once; 1: it crosses head-front, 2: head-rear. A wheel is across the
+ * line from the head, and the line's ends are on two sides of the frame line. */
+QUICK_INLINE int quick_cut(const quick_frame_lines *f, const quick_line *l) {
+  const __m128 side = _mm_sub_ps(_mm_mul_ps(_mm_set1_ps(l->ex), _mm_sub_ps(f->y, _mm_set1_ps(l->by))),
+                                 _mm_mul_ps(_mm_set1_ps(l->ey), _mm_sub_ps(f->x, _mm_set1_ps(l->bx))));
+  const int across = _mm_movemask_ps(_mm_cmple_ps(_mm_mul_ps(side, _mm_shuffle_ps(side, side, 0)), _mm_setzero_ps())) >> 1;
+  const __m128 ends = _mm_loadu_ps(&l->ax);
+  const __m128 span = _mm_sub_ps(_mm_mul_ps(f->along_x, _mm_sub_ps(_mm_shuffle_ps(ends, ends, _MM_SHUFFLE(3, 3, 1, 1)), f->wy)),
+                                 _mm_mul_ps(f->along_y, _mm_sub_ps(_mm_shuffle_ps(ends, ends, _MM_SHUFFLE(2, 2, 0, 0)), f->wx)));
+  return across & 3 & _mm_movemask_ps(_mm_cmple_ps(_mm_mul_ps(span, _mm_movehl_ps(span, span)), _mm_setzero_ps()));
 }
 
 /* crash_check, over the lines of the hit map. */
-static bool quick_crashes(const struct br_quick *q, const br_track *t, const br_bike *bike, bool monster, bool plane) {
+QUICK_INLINE bool quick_crashes(const struct br_quick *q, const br_bike *bike, bool monster, bool plane) {
   const br_vec r = bike->m[BR_RIDER].pos, front = bike->m[BR_FRONT].pos, rear = bike->m[BR_REAR].pos;
   int32_t n;
   const int32_t *list = quick_look(&q->hit, r.x, r.y, &n);
   if (n == 0) return false;
   const __m128 at = LANES(r.x, r.y, r.x, r.y);
   const br_vec head = plane ? plane_helmet(bike) : r;
+  const quick_frame_lines f = quick_frame_of(head, front, rear);
+  const __m128 heads = LANES(head.x, head.y, head.x, head.y);
+  int hit = 0; /* every line is worked out in full: which of them matter is too erratic to branch on */
   for (int32_t k = 0; k < n; ++k) {
-    if (_mm_movemask_ps(_mm_cmpge_ps(at, _mm_loadu_ps(q->head_box[list[k]]))) != 3) continue;
-    const br_seg *s = &t->segs[list[k]];
-    if (!monster && (segments_cross(s->a, s->b, head, front) || segments_cross(head, rear, s->a, s->b))) return true;
-    if (v_len_sq(v_sub(closest_point(head, s->a, s->b), head)) <= 0.0025000002f) return true;
+    const quick_line *l = &q->line[list[k]];
+    const int boxed = _mm_movemask_ps(_mm_cmpge_ps(at, _mm_loadu_ps(q->head_box[list[k]]))) == 3;
+    const int cross = monster ? 0 : quick_cut(&f, l);
+    const int near = _mm_comile_ss(quick_closest(heads, l).gaps, _mm_set_ss(0.0025000002f));
+    hit |= boxed & (near | (cross != 0));
   }
-  return false;
+  return hit;
 }
 
 /* br_frame, for a bike with the abilities in `with` (a constant). False: nothing done, step it the long way.
@@ -1705,7 +1790,6 @@ QUICK_INLINE bool quick_step(br_bike *bike, const br_track *track, const br_inpu
   if (bike->body[0] != BR_RIDER || bike->body[1] != BR_FRONT || bike->body[2] != BR_REAR) return false;
   br_mass *const m = bike->m;
   if (m[0].mass != 1.0f || m[1].mass != 1.0f || m[2].mass != 1.0f) return false;
-  if (g_hanging_fix && p->unbreakable && !p->body_collides) return false;
 
   const double frame = 1.0 / 60.0, slices = frame / 0.003000000026077032 + 1.0;
   const int substeps = (int)((double)p->level_mult * slices);
@@ -1738,7 +1822,7 @@ QUICK_INLINE bool quick_step(br_bike *bike, const br_track *track, const br_inpu
   const int front_follow = front_push == PUSH_BRAKE ? PUSH_BRAKE : PUSH_NONE; /* the front's while the rear is down */
 
   const __m128 dts = _mm_set1_ps(dt);
-  const __m128 fall_x = _mm_set1_ps(p->gravity.x * dt), fall_y = _mm_set1_ps(p->gravity.y * dt);
+  const __m128 fall = _mm_setr_ps(p->gravity.x * dt, p->gravity.y * dt, 0.0f, 0.0f);
   /* the springs, in the order they act: rider-rear, rider-front, rear-front */
   const float axle = with ? rider_axle_height(p, &kDefaultTune) : 0.32f;
   const double up2 = (double)axle * (double)axle;
@@ -1747,16 +1831,23 @@ QUICK_INLINE bool quick_step(br_bike *bike, const br_track *track, const br_inpu
   __m128 rest = _mm_movelh_ps(_mm_cvtpd_ps(_mm_sqrt_pd(_mm_cvtps_pd(rest2))), _mm_set_ss(p->front_x - p->rear_x));
   const float soft_rear = lane(rest, 0) - 0.085f, soft_front = lane(rest, 1) - 0.085f, wheelbase = lane(rest, 2); /* the monster's */
   const __m128 stiff = with & WITH_MONSTER ? LANES(-235.0f, -235.0f, -1600.0f, -1600.0f) : _mm_set1_ps(-1600.0f);
-  const float rider_damping = with & WITH_MONSTER ? -9.0f : -40.0f;
+  const __m128 rider_damping = _mm_set1_ps(with & WITH_MONSTER ? -9.0f : -40.0f), wheel_damping = _mm_set1_ps(-40.0f);
 
-  __m128 x, y, vx, vy;
-  {
-    __m128 a = _mm_loadu_ps(&m[0].pos.x), b = _mm_loadu_ps(&m[1].pos.x), c = _mm_loadu_ps(&m[2].pos.x), d = _mm_setzero_ps();
-    _MM_TRANSPOSE4_PS(a, b, c, d);
-    x = a, y = b, vx = c, vy = d;
-  }
-  __m128 angle = LANES(m[0].angle, m[1].angle, m[2].angle, 0.0f);
   quick_wheel rider = {.spin = m[0].spin}, front = {.spin = m[1].spin}, rear = {.spin = m[2].spin};
+  rider.at = _mm_loadu_ps(&m[0].pos.x), rider.v = _mm_movehl_ps(rider.at, rider.at);
+  front.at = _mm_loadu_ps(&m[1].pos.x), front.v = _mm_movehl_ps(front.at, front.at);
+  rear.at = _mm_loadu_ps(&m[2].pos.x), rear.v = _mm_movehl_ps(rear.at, rear.at);
+  __m128 x, y; /* the positions again, rider, front, rear */
+#define BY_AXIS(x, y, r, f, b)                      \
+  do {                                              \
+    const __m128 rf = _mm_unpacklo_ps((r), (f));    \
+    (x) = _mm_movelh_ps(rf, (b));                   \
+    (y) = _mm_shuffle_ps(rf, (b), _MM_SHUFFLE(1, 1, 3, 2)); \
+  } while (0)
+  BY_AXIS(x, y, rider.at, front.at, rear.at);
+  __m128 angle = LANES(m[0].angle, m[1].angle, m[2].angle, 0.0f);
+  const bool hangs = g_hanging_fix && p->unbreakable && !p->body_collides; /* the ghost hanging fix is on for it */
+  float hang_time = bike->hang_time;
   int zero = 0;
   br_bike own; /* a copy for the monster's and the plane's own steps to work on */
   if (with & (WITH_MONSTER | WITH_PLANE)) {
@@ -1767,14 +1858,10 @@ QUICK_INLINE bool quick_step(br_bike *bike, const br_track *track, const br_inpu
 
   for (int i = 0; i < substeps; ++i) {
     /* 1. gravity */
-    vx = _mm_add_ps(vx, fall_x);
-    vy = _mm_add_ps(vy, fall_y);
-    rider.vx = lane(vx, 0), rider.vy = lane(vy, 0);
-    front.vx = lane(vx, 1), front.vy = lane(vy, 1);
-    rear.vx = lane(vx, 2), rear.vy = lane(vy, 2);
+    rider.v = _mm_add_ps(rider.v, fall), front.v = _mm_add_ps(front.v, fall), rear.v = _mm_add_ps(rear.v, fall);
     if ((with & WITH_MAGNET) && magnet) {
-      quick_pull(q, track, lane(x, 1), lane(y, 1), &front.vx, &front.vy, dt);
-      quick_pull(q, track, lane(x, 2), lane(y, 2), &rear.vx, &rear.vy, dt);
+      front.v = quick_pull(q, track, front.at, front.v, dt);
+      rear.v = quick_pull(q, track, rear.at, rear.v, dt);
     }
     if (with & WITH_MONSTER) {
       const float longer = monster_suspension(&own, raised, own.rear_touch || own.front_touch, dt);
@@ -1790,16 +1877,16 @@ QUICK_INLINE bool quick_step(br_bike *bike, const br_track *track, const br_inpu
     const __m128 ex = _mm_mul_ps(_mm_sub_ps(ox, _mm_mul_ps(ox, ratio)), stiff);
     const __m128 ey = _mm_mul_ps(_mm_sub_ps(oy, _mm_mul_ps(oy, ratio)), stiff);
     /* then the velocities, one spring after the other */
-#define SPRING(k, from, to, damping)                                                                        \
-  do {                                                                                                      \
-    const float sx = lane(ux, k), sy = lane(uy, k);                                                         \
-    const float closing = (((to).vy - (from).vy) * sy) + (((to).vx - (from).vx) * sx);                      \
-    const float jx = (lane(ex, k) + ((sx * closing) * (damping))) * dt, jy = (lane(ey, k) + ((sy * closing) * (damping))) * dt; \
-    (to).vx += jx, (to).vy += jy, (from).vx -= jx, (from).vy -= jy;                                         \
+#define SPRING(from, to, u, e, damping)                                                      \
+  do {                                                                                       \
+    const __m128 closing = both(_mm_mul_ps(_mm_sub_ps((to).v, (from).v), (u)));              \
+    const __m128 j = _mm_mul_ps(_mm_add_ps((e), _mm_mul_ps(_mm_mul_ps((u), closing), (damping))), dts); \
+    (to).v = _mm_add_ps((to).v, j), (from).v = _mm_sub_ps((from).v, j);                      \
   } while (0)
-    SPRING(0, rider, rear, rider_damping);
-    SPRING(1, rider, front, rider_damping);
-    SPRING(2, rear, front, -40.0f);
+    const __m128 u01 = _mm_unpacklo_ps(ux, uy), e01 = _mm_unpacklo_ps(ex, ey);
+    SPRING(rider, rear, u01, e01, rider_damping);
+    SPRING(rider, front, _mm_movehl_ps(u01, u01), _mm_movehl_ps(e01, e01), rider_damping);
+    SPRING(rear, front, _mm_unpackhi_ps(ux, uy), _mm_unpackhi_ps(ex, ey), wheel_damping);
 #undef SPRING
 
     /* 3. the drive state spins the wheels */
@@ -1811,34 +1898,34 @@ QUICK_INLINE bool quick_step(br_bike *bike, const br_track *track, const br_inpu
 
     /* 4. contacts */
     rear.down = front.down = false;
+    rear.rolls = front.rolls = rider.rolls = false;
     if (with & (WITH_MONSTER | WITH_PLANE)) rear.line = front.line = rider.line = -1;
     if (!ghost) {
       int32_t n;
-      rear.x = lane(x, 2), rear.y = lane(y, 2);
-      const int32_t *lines = quick_near(q, near_map, track, rear.x, rear.y, &n);
+      const int32_t *lines = quick_near(q, near_map, track, lane(rear.at, 0), lane(rear.at, 1), &n);
       for (int32_t k = 0; k < n; ++k) {
         const quick_line *l = &q->line[lines[k]];
         if (QUICK_RARE(!quick_contact(&rear, l, lines[k], l->box, rear_push, p, dt, with))) return false;
       }
-      front.x = lane(x, 1), front.y = lane(y, 1);
-      lines = quick_near(q, near_map, track, front.x, front.y, &n);
+      lines = quick_near(q, near_map, track, lane(front.at, 0), lane(front.at, 1), &n);
       for (int32_t k = 0; k < n; ++k) {
         const quick_line *l = &q->line[lines[k]];
         if (QUICK_RARE(!quick_contact(&front, l, lines[k], l->box, rear.down ? front_follow : front_push, p, dt, with))) return false;
       }
       if (solid_rider) {
-        rider.x = lane(x, 0), rider.y = lane(y, 0);
-        lines = quick_near(q, near_map, track, rider.x, rider.y, &n);
+        lines = quick_near(q, near_map, track, lane(rider.at, 0), lane(rider.at, 1), &n);
         for (int32_t k = 0; k < n; ++k)
           if (QUICK_RARE(!quick_contact(&rider, &q->line[lines[k]], lines[k], q->head_box[lines[k]], PUSH_BRAKE, p, dt, with))) return false;
+        quick_spin(&rider);
       }
+      quick_spin(&rear);
+      quick_spin(&front);
     }
 
     /* 5. move */
-    vx = LANES(rider.vx, front.vx, rear.vx, 0.0f);
-    vy = LANES(rider.vy, front.vy, rear.vy, 0.0f);
-    x = _mm_add_ps(x, _mm_mul_ps(vx, dts));
-    y = _mm_add_ps(y, _mm_mul_ps(vy, dts));
+    rider.at = _mm_add_ps(rider.at, _mm_mul_ps(rider.v, dts));
+    front.at = _mm_add_ps(front.at, _mm_mul_ps(front.v, dts));
+    rear.at = _mm_add_ps(rear.at, _mm_mul_ps(rear.v, dts));
     angle = _mm_add_ps(_mm_mul_ps(LANES(rider.spin, front.spin, rear.spin, 0.0f), dts), angle);
     const __m128 size = _mm_andnot_ps(_mm_set1_ps(-0.0f), angle);
     if (QUICK_RARE(_mm_movemask_ps(_mm_cmplt_ps(size, _mm_set1_ps(360.0f))) != 15))
@@ -1851,58 +1938,73 @@ QUICK_INLINE bool quick_step(br_bike *bike, const br_track *track, const br_inpu
       if (front.line >= 0) front_seg = &track->segs[front.line];
       for (int k = 0; k < BR_MASS_COUNT; ++k) {
         const quick_wheel *w = k == BR_RIDER ? &rider : k == BR_FRONT ? &front : &rear;
-        own.m[k].vel = (br_vec){w->vx, w->vy};
+        own.m[k].pos = vec_of(w->at), own.m[k].vel = vec_of(w->v);
       }
-      own.m[0].pos = (br_vec){lane(x, 0), lane(y, 0)};
-      own.m[1].pos = (br_vec){lane(x, 1), lane(y, 1)};
-      own.m[2].pos = (br_vec){lane(x, 2), lane(y, 2)};
     }
     if (with & WITH_MONSTER) {
       monster_limit(&own, rear_seg, front_seg);
-      rider.vx = own.m[0].vel.x, rider.vy = own.m[0].vel.y;
-      front.vx = own.m[1].vel.x, front.vy = own.m[1].vel.y;
-      rear.vx = own.m[2].vel.x, rear.vy = own.m[2].vel.y;
-      x = LANES(own.m[0].pos.x, own.m[1].pos.x, own.m[2].pos.x, 0.0f);
-      y = LANES(own.m[0].pos.y, own.m[1].pos.y, own.m[2].pos.y, 0.0f);
-      vx = LANES(rider.vx, front.vx, rear.vx, 0.0f);
-      vy = LANES(rider.vy, front.vy, rear.vy, 0.0f);
+      rider.at = pair(&own.m[0].pos.x), rider.v = pair(&own.m[0].vel.x);
+      front.at = pair(&own.m[1].pos.x), front.v = pair(&own.m[1].vel.x);
+      rear.at = pair(&own.m[2].pos.x), rear.v = pair(&own.m[2].vel.x);
+    }
+
+    if (QUICK_RARE(hangs)) {
+      /* the ghost hanging fix, as in substep(): the pull map shows every line that reaches a frame line under 0.7 long */
+      const br_vec r = vec_of(rider.at), f = vec_of(front.at), b = vec_of(rear.at);
+      if (!(v_len_sq(v_sub(f, r)) < 0.49f && v_len_sq(v_sub(b, r)) < 0.49f)) return false;
+      bool hanging = false;
+      if (!ghost) {
+        const quick_frame_lines frame_lines = quick_frame_of(r, f, b);
+        int32_t n;
+        const int32_t *lines = quick_near(q, &q->pull, track, r.x, r.y, &n);
+        for (int32_t k = 0; k < n && !hanging; ++k) hanging = quick_cut(&frame_lines, &q->line[lines[k]]) == 3;
+      }
+      hang_time = hanging ? hang_time + dt : 0.0f;
+      if (hang_time >= 0.4f) {
+        const float mx = (f.x + b.x) * 0.5f, my = (f.y + b.y) * 0.5f;
+        front.at = _mm_setr_ps(b.x, b.y, 0.0f, 0.0f), rear.at = _mm_setr_ps(f.x, f.y, 0.0f, 0.0f);
+        rider.at = _mm_setr_ps((mx * 2.0f) - r.x, (my * 2.0f) - r.y, 0.0f, 0.0f);
+        hang_time = 0.0f;
+      }
     }
 
     /* 6. lean: the centre of mass, the momentum round it, and the turn towards the tilt */
-    const __m128 sums = LANES(((0.0f + lane(x, 0)) + lane(x, 1)) + lane(x, 2), ((0.0f + lane(y, 0)) + lane(y, 1)) + lane(y, 2),
-                              ((0.0f + rider.vx) + front.vx) + rear.vx, ((0.0f + rider.vy) + front.vy) + rear.vy);
+    __m128 vx, vy;
+    BY_AXIS(x, y, rider.at, front.at, rear.at);
+    BY_AXIS(vx, vy, rider.v, front.v, rear.v);
+    const __m128 sums = _mm_movelh_ps(_mm_add_ps(_mm_add_ps(rider.at, front.at), rear.at), _mm_add_ps(_mm_add_ps(rider.v, front.v), rear.v));
     const __m128 centre = _mm_div_ps(sums, _mm_set1_ps(3.0f));
     const __m128 cx = _mm_sub_ps(x, _mm_shuffle_ps(centre, centre, _MM_SHUFFLE(0, 0, 0, 0)));
     const __m128 cy = _mm_sub_ps(y, _mm_shuffle_ps(centre, centre, _MM_SHUFFLE(1, 1, 1, 1)));
     const __m128 spread = _mm_add_ps(_mm_mul_ps(cy, cy), _mm_mul_ps(cx, cx));
     const __m128 turn = _mm_sub_ps(_mm_mul_ps(x, vy), _mm_mul_ps(y, vx));
     const float inertia = lane(spread, 2) + (lane(spread, 1) + lane(spread, 0));
-    const float around = (lane(centre, 0) * lane(centre, 3)) - (lane(centre, 1) * lane(centre, 2));
-    const float momentum = (lane(turn, 2) + (lane(turn, 1) + (lane(turn, 0) + 0.0f))) - (around * 3.0f);
+    const __m128 across = _mm_mul_ps(centre, _mm_shuffle_ps(centre, centre, _MM_SHUFFLE(0, 1, 2, 3))); /* x * vy, y * vx */
+    const float around = lane(across, 0) - lane(across, 1);
+    const float momentum = (lane(turn, 2) + (lane(turn, 1) + lane(turn, 0))) - (around * 3.0f);
     const float aim = (with & WITH_MONSTER) && !rear.down && !front.down ? monster_air_steer(target, inertia) : target;
     if (with & WITH_PLANE) {
       plane_airflow(&own, p, tilt, dt, input->brake, (br_vec){lane(centre, 2), lane(centre, 3)}, rear_seg);
-      vx = LANES(own.m[0].vel.x, own.m[1].vel.x, own.m[2].vel.x, 0.0f);
-      vy = LANES(own.m[0].vel.y, own.m[1].vel.y, own.m[2].vel.y, 0.0f);
+      rider.v = pair(&own.m[0].vel.x), front.v = pair(&own.m[1].vel.x), rear.v = pair(&own.m[2].vel.x);
     }
     const float torque = (((aim - momentum) * 15.0f) * dt) / inertia;
     if (!front.down || torque >= 0.0f) {
       const __m128 by = _mm_set1_ps(torque), tiny = _mm_set1_ps(g_rot_cos); /* cos of the game's 90 degrees; its sin is 1 */
-      vx = _mm_add_ps(vx, _mm_mul_ps(_mm_sub_ps(_mm_mul_ps(cx, tiny), cy), by));
-      vy = _mm_add_ps(vy, _mm_mul_ps(_mm_add_ps(_mm_mul_ps(cy, tiny), cx), by));
+      const __m128 lx = _mm_sub_ps(_mm_mul_ps(cx, tiny), cy), ly = _mm_add_ps(_mm_mul_ps(cy, tiny), cx), rf = _mm_unpacklo_ps(lx, ly);
+      rider.v = _mm_add_ps(rider.v, _mm_mul_ps(rf, by));
+      front.v = _mm_add_ps(front.v, _mm_mul_ps(_mm_movehl_ps(rf, rf), by));
+      rear.v = _mm_add_ps(rear.v, _mm_mul_ps(_mm_unpackhi_ps(lx, ly), by));
     }
   }
 
   /* anything infinite or not a number: v - v is 0 only for a finite v, and one that is not stays so */
+  const __m128 a = _mm_movelh_ps(rider.at, rider.v), b = _mm_movelh_ps(front.at, front.v), c = _mm_movelh_ps(rear.at, rear.v);
   {
-    const __m128 a = _mm_add_ps(_mm_sub_ps(x, x), _mm_sub_ps(y, y)), b = _mm_add_ps(_mm_sub_ps(vx, vx), _mm_sub_ps(vy, vy));
-    const __m128 fine = _mm_cmpeq_ps(_mm_add_ps(_mm_add_ps(a, b), _mm_sub_ps(angle, angle)), _mm_setzero_ps());
-    if (QUICK_RARE(zero || (_mm_movemask_ps(fine) & 7) != 7)) return false;
+    const __m128 off = _mm_add_ps(_mm_add_ps(_mm_sub_ps(a, a), _mm_sub_ps(b, b)), _mm_add_ps(_mm_sub_ps(c, c), _mm_sub_ps(angle, angle)));
+    if (QUICK_RARE(zero || _mm_movemask_ps(_mm_cmpeq_ps(off, _mm_setzero_ps())) != 15)) return false;
   }
 
-  __m128 a = x, b = y, c = vx, d = vy;
-  _MM_TRANSPOSE4_PS(a, b, c, d);
-  const br_vec at_rider = {_mm_cvtss_f32(a), lane(a, 1)}, at_front = {_mm_cvtss_f32(b), lane(b, 1)}, at_rear = {_mm_cvtss_f32(c), lane(c, 1)};
+  const br_vec at_rider = vec_of(a), at_front = vec_of(b), at_rear = vec_of(c);
   const br_vec to_front = v_sub(at_front, at_rider), to_rear = v_sub(at_rear, at_rider);
   /* (the monster's frame lines do not count for its crash test) */
   if (!(with & WITH_MONSTER) && QUICK_RARE(!(v_len_sq(to_front) < 1.0f && v_len_sq(to_rear) < 1.0f))) return false; /* stretched past what the hit map covers */
@@ -1913,14 +2015,16 @@ QUICK_INLINE bool quick_step(br_bike *bike, const br_track *track, const br_inpu
   _mm_storeu_ps(&m[2].pos.x, c);
   m[0].angle = lane(angle, 0), m[1].angle = lane(angle, 1), m[2].angle = lane(angle, 2);
   m[0].spin = rider.spin, m[1].spin = front.spin, m[2].spin = rear.spin;
+#undef BY_AXIS
   bike->rider = BR_RIDER, bike->front = BR_FRONT, bike->rear = BR_REAR;
   bike->state = state;
   bike->rear_touch = rear.down;
   bike->front_touch = front.down;
   bike->ability_on = held;
   bike->ability2_on = held2;
+  bike->hang_time = hang_time;
 
-  if (!p->unbreakable && !ghost && quick_crashes(q, track, bike, (with & WITH_MONSTER) != 0, plane_frame(p->ability))) {
+  if (!p->unbreakable && !ghost && quick_crashes(q, bike, (with & WITH_MONSTER) != 0, plane_frame(p->ability))) {
     set_state(bike, BR_STATE_CRASHED, p);
     bike->crashed = true;
   }
@@ -1928,18 +2032,48 @@ QUICK_INLINE bool quick_step(br_bike *bike, const br_track *track, const br_inpu
   return true;
 }
 
+/* One function per kind of bike: in a single one the compiler runs out of registers for all of them. The same code is
+ * compiled again for processors with AVX2 and with AVX-512 (more registers, shorter code; -ffp-contract=off keeps the
+ * float operations the same), and the running processor's is picked at the first frame. */
+#define QUICK_KIND(name, target, with)                                                                                 \
+  static QUICK_APART target bool name(br_bike *bike, const br_track *track, const br_input *input, const br_bike_params *p) { \
+    return quick_step(bike, track, input, p, with);                                                                    \
+  }
+#define QUICK_KINDS(tag, target)                                                                                       \
+  QUICK_KIND(quick_plain_##tag, target, 0)                                                                             \
+  QUICK_KIND(quick_magnet_##tag, target, WITH_MAGNET)                                                                  \
+  QUICK_KIND(quick_monster_##tag, target, WITH_MONSTER)                                                                \
+  QUICK_KIND(quick_plane_##tag, target, WITH_PLANE)                                                                    \
+  QUICK_KIND(quick_monster_plane_##tag, target, WITH_MONSTER | WITH_PLANE)                                             \
+  QUICK_KIND(quick_magnet_plane_##tag, target, WITH_MAGNET | WITH_PLANE)                                               \
+  static const quick_fn kQuick_##tag[BR_ABILITY_COUNT] = {                                                             \
+      [BR_ABILITY_NONE] = quick_plain_##tag,                                                                           \
+      [BR_ABILITY_PHASE] = quick_plain_##tag,                                                                          \
+      [BR_ABILITY_MAGNET] = quick_magnet_##tag,                                                                        \
+      [BR_ABILITY_MONSTER] = quick_monster_##tag,                                                                      \
+      [BR_ABILITY_PLANE] = quick_plane_##tag,                                                                          \
+      [BR_ABILITY_PHASE_MONSTER_PLANE] = quick_monster_plane_##tag,                                                    \
+      [BR_ABILITY_PHASE_MAGNET_PLANE] = quick_magnet_plane_##tag,                                                      \
+  };
+
+QUICK_KINDS(sse2, )
+#if defined(__GNUC__) && defined(__x86_64__)
+QUICK_KINDS(avx2, __attribute__((target("avx2"))))
+QUICK_KINDS(avx512, __attribute__((target("avx2,avx512f,avx512vl"))))
+#endif
+
+static const quick_fn *quick_pick(void) {
+#if defined(__GNUC__) && defined(__x86_64__)
+  __builtin_cpu_init();
+  if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl")) return kQuick_avx512;
+  if (__builtin_cpu_supports("avx2")) return kQuick_avx2;
+#endif
+  return kQuick_sse2;
+}
+
 static bool quick_frame(br_bike *bike, const br_track *track, const br_input *input) {
   const br_bike_params *p = br_bike_get(bike->bike_index);
-  switch (p->ability) {
-  case BR_ABILITY_NONE:
-  case BR_ABILITY_PHASE: return quick_step(bike, track, input, p, 0);
-  case BR_ABILITY_MAGNET: return quick_step(bike, track, input, p, WITH_MAGNET);
-  case BR_ABILITY_MONSTER: return quick_step(bike, track, input, p, WITH_MONSTER);
-  case BR_ABILITY_PLANE: return quick_step(bike, track, input, p, WITH_PLANE);
-  case BR_ABILITY_PHASE_MONSTER_PLANE: return quick_step(bike, track, input, p, WITH_MONSTER | WITH_PLANE);
-  case BR_ABILITY_PHASE_MAGNET_PLANE: return quick_step(bike, track, input, p, WITH_MAGNET | WITH_PLANE);
-  default: return false;
-  }
+  return p->ability < BR_ABILITY_COUNT && g_quick[p->ability](bike, track, input, p);
 }
 
 #undef LANES
