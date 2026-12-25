@@ -308,7 +308,7 @@ static const ft_setting_desc kRenderSettings[SETTING_COUNT] = {
     {"render_game_assets", "Bike art", "Show the imported Bike Race bike bodies and wheels.", "Bike Race", FT_VALUE_BOOL, 0, 1, FT_SETTING_RENDER},
     {"render_background_asset", "Background", "Show the imported map background layers.", "Bike Race", FT_VALUE_BOOL, 0, 1, FT_SETTING_RENDER},
     {"render_track_asset", "Track art", "Show the imported textured map surfaces and the finish flag.", "Bike Race", FT_VALUE_BOOL, 0, 1, FT_SETTING_RENDER},
-    {"render_hitboxes", "Hitboxes", "Show the bike collision points, wheels and frame lines.", "Bike Race", FT_VALUE_BOOL, 0, 1, FT_SETTING_RENDER},
+    {"render_hitboxes", "Hitboxes", "Show the bike collision points, wheels, frame lines and the out of bounds line.", "Bike Race", FT_VALUE_BOOL, 0, 1, FT_SETTING_RENDER},
     {"render_tilt_indicator", "Tilt indicator", "Show the phone's tilt as a rotating rectangle in the top right corner, with a bar under it marking where the mouse is while recording.", "Bike Race", FT_VALUE_BOOL, 0, 1, FT_SETTING_RENDER},
     {"render_solid_ground", "Solid ground", "The game's Solid Ground option. On: the textured road with dirt under it. Off: the classic look, a thin red strip along the track and no dirt.", "Bike Race", FT_VALUE_BOOL, 0, 1, FT_SETTING_RENDER},
     {"render_fixed_zoom", "Fixed zoom", "Follow rider keeps one zoom, as the game's at racing speed, instead of starting zoomed in and zooming out as the bike speeds up.", "Bike Race", FT_VALUE_BOOL, 0, 1, FT_SETTING_RENDER},
@@ -2852,6 +2852,19 @@ static void draw_track(ft_game *game, const ft_engine_api *api, const ft_level *
   }
   /* the start point, a hitbox-view marker */
   if (render_hitboxes) draw_cross(api, L, 1.5f, t->start, 0.05f, (ft_color){0.0f, 1.0f, 1.0f, 1.0f});
+  /* Out of level: the rider point crashes past these lines (frame_end in br_sim.c). There is no limit
+   * upwards, so the sides run to the top of the view. */
+  if (render_hitboxes) {
+    const ft_vec2 left = to_view(L, (br_vec){t->min.x - 1.f, t->min.y - 0.5f});
+    const ft_vec2 right = to_view(L, (br_vec){t->max.x + 1.f, t->min.y - 0.5f});
+    const float top = camera.visible.y - 1.f;
+    const ft_color limit = {kHead.r, kHead.g, kHead.b, 0.3f}; /* faint */
+    api->draw_line(1.5f, left, right, limit, W_MED);
+    if (top < left.y) {
+      api->draw_line(1.5f, left, (ft_vec2){left.x, top}, limit, W_MED);
+      api->draw_line(1.5f, right, (ft_vec2){right.x, top}, limit, W_MED);
+    }
+  }
 }
 
 /* Collision shapes exactly as the physics uses them. */
