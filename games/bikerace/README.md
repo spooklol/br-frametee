@@ -226,6 +226,9 @@ track ends); a run that does not finish says `unfinished`.
 the linked player's fastest finished run on the open level, with the selected track's bike, as a new group.
 **Search maps with MP link** on the start screen lists every map and bike the player has a finished run of;
 clicking one opens the map with that bike and the replay.
+**Open link file...** there takes a text file with any number of links and lists the runs of all their players.
+Its runs and replays are saved in the module's cache, so opening it again (a button with its name) needs no
+download; right-click the button to look for new runs.
 A link names a player, and a match keeps only its last two races, so older runs are gone. The game stores
 ten poses a second; the ticks between are interpolated. A replay has no inputs. The search uses the game's
 own match store, read only, with an anonymous device id kept in the module's cache (`br_replay.c`).

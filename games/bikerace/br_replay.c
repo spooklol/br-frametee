@@ -22,10 +22,12 @@
 #include <time.h>
 
 #ifdef _WIN32
+#include <direct.h>
 #include <process.h>
 #include <windows.h>
 #else
 #include <pthread.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -56,6 +58,7 @@
 #define ID_MAX 80
 #define MAX_LINKS 1000     /* in one link file */
 #define MAX_LINK_FILES 24
+#define GHOSTS_PER_READ 25
 
 /* ---- the recording -------------------------------------------------------------- */
 
@@ -558,8 +561,9 @@ static size_t base64_decode(uint8_t *data, size_t n) {
 enum { JOB_RUNNING, JOB_DONE, JOB_ABANDONED };
 enum { STAGE_LINK, STAGE_CONNECT, STAGE_MATCHES, STAGE_GHOST };
 
-/* What a job does: find and download one run, list every run of the player, or download a listed one. */
-enum { JOB_FIND, JOB_LIST, JOB_FETCH };
+/* What a job does: find and download one run, list every run of the player, download a listed one, or save
+ * the ghosts of every listed run. */
+enum { JOB_FIND, JOB_LIST, JOB_FETCH, JOB_SAVE };
 #define RUN_CANDIDATES 4
 
 /* A ride that counts, and where its ghost is. */
@@ -588,6 +592,7 @@ typedef struct job {
   bool other_bike, unfinished; /* what else there was on the level, to say so */
   char level_name[96], bike_name[96];
   char device_file[1024];
+  char saved[1024]; /* where the link's runs are saved, without the extension */
   CURL *curl;
   /* the result, once JOB_DONE */
   bool ok;
@@ -1115,18 +1120,244 @@ done:
   return ok;
 }
 
-/* Downloads the fastest of j->run whose ghost is there. */
+/* --- saved runs ---
+ * What a link file's links had, so opening it again needs no server. Per link, <saved>.txt has its runs
+ * and <saved>.bin their ghosts as the match store has them, one after another:
+ *   ghost <match> <attribute> <time> <size>\n<bytes>\n      size 0 when the store has none */
+typedef struct saved_ghost {
+  char match[2 * ID_MAX + 2];
+  char ghost[8];
+  float time;
+  long at, size;
+} saved_ghost;
+
+static FILE *saved_open(const char *saved, const char *extension, const char *mode) {
+  char path[1040];
+  snprintf(path, sizeof(path), "%s%s", saved, extension);
+  return saved[0] ? fopen(path, mode) : NULL;
+}
+
+static void save_runs(const char *saved, const run *runs, int count) {
+  FILE *f = saved_open(saved, ".txt", "wb");
+  if (!f) return;
+  for (int i = 0; i < count; ++i) {
+    fprintf(f, "run %d %d %d %d\n", runs[i].world, runs[i].level, runs[i].bike, runs[i].count);
+    for (int k = 0; k < runs[i].count; ++k) {
+      const candidate *c = &runs[i].best[k];
+      char player[sizeof(c->player)];
+      snprintf(player, sizeof(player), "%s", c->player);
+      for (char *p = player; *p; ++p)
+        if ((unsigned char)*p < ' ') *p = ' ';
+      fprintf(f, "%s %s %.9g %s\n", c->match, c->ghost, (double)c->time, player);
+    }
+  }
+  fclose(f);
+}
+
+/* The saved runs, malloc'd; NULL when there are none. */
+static run *load_runs(const char *saved, int *count) {
+  *count = 0;
+  FILE *f = saved_open(saved, ".txt", "rb");
+  if (!f) return NULL;
+  run *runs = NULL;
+  int room = 0, wanted = 0;
+  char line[400];
+  while (fgets(line, sizeof(line), f)) {
+    line[strcspn(line, "\r\n")] = 0;
+    run r = {0};
+    candidate c = {0};
+    int at = 0;
+    if (sscanf(line, "run %d %d %d %d", &r.world, &r.level, &r.bike, &wanted) == 4) {
+      if (*count == room) {
+        room = room ? 2 * room : 64;
+        run *grown = (run *)realloc(runs, (size_t)room * sizeof(run));
+        if (!grown) break;
+        runs = grown;
+      }
+      runs[(*count)++] = r;
+    } else if (*count && sscanf(line, "%161s %7s %f %n", c.match, c.ghost, &c.time, &at) == 3 && at > 0) {
+      snprintf(c.player, sizeof(c.player), "%s", line + at);
+      keep_best(&runs[*count - 1], &c);
+    }
+  }
+  fclose(f);
+  int kept = 0; /* (one cut short has no candidates) */
+  for (int i = 0; i < *count; ++i)
+    if (runs[i].count) runs[kept++] = runs[i];
+  *count = kept;
+  if (kept) return runs;
+  free(runs);
+  return NULL;
+}
+
+/* Lists a file of ghosts, malloc'd; *end is where the next one goes, over one that was cut short. */
+static saved_ghost *list_ghosts(FILE *f, int *count, long *end) {
+  saved_ghost *list = NULL, g;
+  int room = 0;
+  char line[300];
+  *count = 0;
+  *end = 0;
+  fseek(f, 0, SEEK_END);
+  const long size = ftell(f);
+  rewind(f);
+  while (fgets(line, sizeof(line), f) && sscanf(line, "ghost %161s %7s %f %ld", g.match, g.ghost, &g.time, &g.size) == 4) {
+    g.at = ftell(f);
+    if (g.size < 0 || g.size >= size - g.at || fseek(f, g.size, SEEK_CUR) || fgetc(f) != '\n') break;
+    if (*count == room) {
+      room = room ? 2 * room : 64;
+      saved_ghost *grown = (saved_ghost *)realloc(list, (size_t)room * sizeof(*list));
+      if (!grown) break;
+      list = grown;
+    }
+    list[(*count)++] = g;
+    *end = ftell(f);
+  }
+  return list;
+}
+
+static const saved_ghost *find_ghost(const saved_ghost *list, int count, const candidate *c) {
+  for (int i = 0; i < count; ++i)
+    if (list[i].time == c->time && strcmp(list[i].match, c->match) == 0 && strcmp(list[i].ghost, c->ghost) == 0) return &list[i];
+  return NULL;
+}
+
+/* A run's saved ghost, malloc'd. False when it is not saved; true with NULL when the store has none. */
+static bool load_ghost(const char *saved, const candidate *c, uint8_t **data, size_t *size) {
+  *data = NULL;
+  *size = 0;
+  FILE *f = saved_open(saved, ".bin", "rb");
+  if (!f) return false;
+  int count;
+  long end;
+  saved_ghost *list = list_ghosts(f, &count, &end);
+  const saved_ghost *g = find_ghost(list, count, c);
+  bool found = g != NULL;
+  if (g && g->size) {
+    *data = (uint8_t *)malloc((size_t)g->size);
+    *size = (size_t)g->size;
+    found = *data && fseek(f, g->at, SEEK_SET) == 0 && fread(*data, 1, *size, f) == *size;
+    if (!found) {
+      free(*data);
+      *data = NULL;
+    }
+  }
+  free(list);
+  fclose(f);
+  return found;
+}
+
+/* The attribute with the time of a ghost's run: "ctct" for "ctcd". */
+static const char *ghost_time(const char *ghost, char out[8]) {
+  snprintf(out, 8, "%s", ghost);
+  if (out[0]) out[strlen(out) - 1] = 't';
+  return out;
+}
+
+/* A run's ghost in its match as the store has it, malloc'd; NULL when it is gone, or another race has taken
+ * its place since the run was listed. */
+static uint8_t *ghost_in(const char *item, const candidate *c, size_t *size) {
+  char key[8], time_text[32];
+  *size = 0;
+  if (!attribute_text(item, ghost_time(c->ghost, key), time_text, sizeof(time_text)) || strtof(time_text, NULL) != c->time) return NULL;
+  return js_bytes(attribute(item, c->ghost, "S"), size);
+}
+
+/* Downloads the ghosts of the link's saved runs that are not saved yet. */
+static bool save_ghosts(job *j) {
+  j->runs = load_runs(j->saved, &j->run_count);
+  if (!j->runs) return true;
+  FILE *f = saved_open(j->saved, ".bin", "r+b");
+  if (!f) f = saved_open(j->saved, ".bin", "w+b");
+  if (!f) return fail(j, "The replays could not be saved.");
+  int have = 0, left = 0;
+  long end;
+  saved_ghost *list = list_ghosts(f, &have, &end);
+  const candidate **wanted = (const candidate **)calloc((size_t)j->run_count, sizeof(*wanted));
+  for (int i = 0; wanted && i < j->run_count; ++i)
+    if (!find_ghost(list, have, &j->runs[i].best[0])) wanted[left++] = &j->runs[i].best[0];
+  free(list);
+  fseek(f, end, SEEK_SET);
+  text body = {0}, answer = {0};
+  bool ok = wanted != NULL;
+  if (left) {
+    ok = connect_store(j);
+    atomic_store(&j->stage, STAGE_GHOST);
+  }
+  for (int idle = 0; ok && left && !stopped(j);) {
+    /* the matches of the first few; two runs can be of one match, which a request may only name once */
+    const char *match[GHOSTS_PER_READ];
+    int matches = 0;
+    text_free(&body);
+    text_str(&body, "{\"RequestItems\":{\"" MATCHES_TABLE "\":{\"ProjectionExpression\":\"id,ctct,ctot,ltct,ltot,ctcd,ctod,ltcd,ltod\",\"Keys\":[");
+    for (int i = 0; i < left && matches < GHOSTS_PER_READ; ++i) {
+      bool named = false;
+      for (int k = 0; k < matches && !named; ++k) named = strcmp(match[k], wanted[i]->match) == 0;
+      if (named) continue;
+      if (matches) text_str(&body, ",");
+      add_key(&body, wanted[i]->match);
+      match[matches++] = wanted[i]->match;
+    }
+    text_str(&body, "]}}}");
+    ok = !body.failed && store_read(j, "BatchGetItem", body.data, &answer);
+    if (!ok) break;
+    /* those it had no room for are asked for again; any other it did not send is gone */
+    const char *unread = js_get(js_get(js_get(answer.data, "UnprocessedKeys"), MATCHES_TABLE), "Keys");
+    int kept = 0;
+    for (int i = 0; i < left; ++i) {
+      const candidate *c = wanted[i];
+      bool asked = false, waits = false;
+      for (int k = 0; k < matches && !asked; ++k) asked = strcmp(match[k], c->match) == 0;
+      char id[2 * ID_MAX + 2];
+      for (const char *key = asked ? js_first(unread) : NULL; key && !waits; key = js_next(key))
+        waits = attribute_text(key, "id", id, sizeof(id)) && strcmp(id, c->match) == 0;
+      if (!asked || waits) {
+        wanted[kept++] = c;
+        continue;
+      }
+      size_t size = 0;
+      uint8_t *data = NULL;
+      for (const char *item = js_first(js_get(js_get(answer.data, "Responses"), MATCHES_TABLE)); item; item = js_next(item))
+        if (attribute_text(item, "id", id, sizeof(id)) && strcmp(id, c->match) == 0) {
+          data = ghost_in(item, c, &size);
+          break;
+        }
+      fprintf(f, "ghost %s %s %.9g %ld\n", c->match, c->ghost, (double)c->time, (long)size);
+      if (size) fwrite(data, 1, size, f);
+      fputc('\n', f);
+      free(data);
+    }
+    if (fflush(f) != 0 || ferror(f)) ok = fail(j, "The replays could not be saved.");
+    idle = kept < left ? 0 : idle + 1;
+    left = kept;
+    if (idle > 5) ok = fail(j, "Bike Race's match server is busy.");
+    if (left) pause_ms(100 << idle);
+  }
+  text_free(&body);
+  text_free(&answer);
+  free(wanted);
+  fclose(f);
+  return ok;
+}
+
+/* Downloads the fastest of j->run whose ghost is there, unless it is saved. */
 static bool fetch_ghost(job *j) {
   text body = {0}, answer = {0};
   bool ok = false;
-  if (j->run.count && !connect_store(j)) return false;
   atomic_store(&j->stage, STAGE_GHOST);
   for (int i = 0; i < j->run.count && !ok && !stopped(j); ++i) {
     const candidate *c = &j->run.best[i];
+    size_t size = 0;
+    uint8_t *packed = NULL;
+    char *ghost = NULL, time_key[8];
+    if (load_ghost(j->saved, c, &packed, &size)) goto unpack;
+    if (!connect_store(j)) goto done;
+    atomic_store(&j->stage, STAGE_GHOST);
     text_free(&body);
     /* a batch of one: the game only reads matches in batches, and the store takes no other read of them */
     text_str(&body, "{\"RequestItems\":{\"" MATCHES_TABLE "\":{\"ProjectionExpression\":\"");
     text_str(&body, c->ghost);
+    text_str(&body, ",");
+    text_str(&body, ghost_time(c->ghost, time_key));
     text_str(&body, "\",\"Keys\":[");
     add_key(&body, c->match);
     text_str(&body, "]}}}");
@@ -1137,9 +1368,9 @@ static bool fetch_ghost(job *j) {
       item = js_first(js_get(js_get(answer.data, "Responses"), MATCHES_TABLE));
       if (!js_get(js_get(answer.data, "UnprocessedKeys"), MATCHES_TABLE)) break;
     }
-    size_t size = 0;
-    uint8_t *packed = item ? js_bytes(attribute(item, c->ghost, "S"), &size) : NULL;
-    char *ghost = packed ? unpack_ghost(packed, size) : NULL;
+    packed = item ? ghost_in(item, c, &size) : NULL;
+  unpack:
+    ghost = packed ? unpack_ghost(packed, size) : NULL;
     ok = ghost && write_recording(j, c, ghost);
     free(ghost);
     free(packed);
@@ -1167,6 +1398,7 @@ static int run_order(const void *pa, const void *pb) {
 
 static bool search(job *j) {
   if (j->kind == JOB_FETCH) return fetch_ghost(j);
+  if (j->kind == JOB_SAVE) return save_ghosts(j);
   if (!find_runs(j)) return false;
   if (j->kind == JOB_FIND) return fetch_ghost(j);
   if (j->run_count == 0) return fail(j, "This player's matches have no finished runs.");
@@ -1212,16 +1444,39 @@ static void drop_job(job **slot) {
   *slot = NULL;
 }
 
-/* Starts a job into *slot; `wanted` is the run to find or download. */
+/* Where a link's runs are saved, without the extension. */
+static void saved_path(const ft_engine_api *engine, const char *link, char *out, size_t size) {
+  static bool made;
+  if (!made) {
+    engine->resolve_cache_path("replays", out, size);
+#ifdef _WIN32
+    _mkdir(out);
+#else
+    mkdir(out, 0755);
+#endif
+    made = true;
+  }
+  sha256 s;
+  uint8_t digest[32];
+  sha256_start(&s);
+  sha256_add(&s, link, strlen(link));
+  sha256_end(&s, digest);
+  char name[40] = "replays/";
+  for (int i = 0; i < 12; ++i) snprintf(name + 8 + 2 * i, 3, "%02x", digest[i]);
+  engine->resolve_cache_path(name, out, size);
+}
+
+/* Starts a job into *slot; `link` is the one the run came from when downloading, and `wanted` is the run to find or download. */
 static void start_job(const ft_engine_api *engine, job **slot, int kind, const char *link, const br_replay_target *target, const run *wanted) {
   static bool ready;
   if (!ready) curl_global_init(CURL_GLOBAL_DEFAULT);
   ready = true;
-  g_message[0] = 0;
+  if (kind != JOB_SAVE) g_message[0] = 0;
   job *j = (job *)calloc(1, sizeof(*j));
   if (!j) return;
   snprintf(j->link, sizeof(j->link), "%s", link);
   j->kind = kind;
+  if (kind == JOB_FETCH || kind == JOB_SAVE) saved_path(engine, link, j->saved, sizeof(j->saved));
   if (wanted) j->run = *wanted;
   if (target) {
     j->bike_code = target->bike_code;
@@ -1262,12 +1517,13 @@ static void show_progress(job *j) {
 
 typedef struct found_run {
   run run;
+  int link;   /* in g_links */
   bool known; /* the level and the bike are there to open */
   char level_name[96], bike_name[96], level_id[64];
   int64_t bike_code;
 } found_run;
 
-static job *g_list_job, *g_fetch_job;
+static job *g_list_job, *g_fetch_job, *g_save_job;
 static found_run *g_found;
 static int g_found_count, g_found_room;
 static found_run g_clicked; /* the run being downloaded, or downloaded last */
@@ -1276,6 +1532,9 @@ static char g_maps_message[320];
 /* Links of the search under way, looked up one after another. */
 static char **g_links;
 static int g_link_count, g_link_next, g_link_failed;
+static bool g_keep;     /* they are a file's: what they had is saved */
+static bool g_refresh;  /* look them up even when that is there */
+static int g_save_next; /* the link whose ghosts are saved next */
 static bool g_many; /* the runs are of several players: each with its name */
 
 /* A replay waiting for its level to open. */
@@ -1307,22 +1566,23 @@ static bool same_ride(const run *a, const run *b) {
 }
 
 /* Adds a player's runs to the list. */
-static void list_found(job *j, br_replay_describe describe) {
+static void list_found(const run *runs, int count, int link, br_replay_describe describe) {
   const int before = g_found_count;
-  if (before + j->run_count > g_found_room) {
-    const int room = 2 * (before + j->run_count);
+  if (before + count > g_found_room) {
+    const int room = 2 * (before + count);
     found_run *grown = (found_run *)realloc(g_found, (size_t)room * sizeof(*g_found));
     if (!grown) return;
     g_found = grown;
     g_found_room = room;
   }
-  for (int i = 0; i < j->run_count; ++i) {
+  for (int i = 0; i < count; ++i) {
     bool there = false; /* two links of one player */
-    for (int k = 0; k < before && !there; ++k) there = same_ride(&g_found[k].run, &j->runs[i]);
+    for (int k = 0; k < before && !there; ++k) there = same_ride(&g_found[k].run, &runs[i]);
     if (there) continue;
     found_run *f = &g_found[g_found_count++];
     memset(f, 0, sizeof(*f));
-    f->run = j->runs[i];
+    f->run = runs[i];
+    f->link = link;
     br_replay_target t = {.world = f->run.world, .level = f->run.level, .bike = f->run.bike};
     f->known = describe(&t, f->level_id, sizeof(f->level_id));
     f->bike_code = t.bike_code;
@@ -1330,6 +1590,34 @@ static void list_found(job *j, br_replay_describe describe) {
     snprintf(f->bike_name, sizeof(f->bike_name), "%s", t.bike_name);
   }
   qsort(g_found, (size_t)g_found_count, sizeof(*g_found), found_order);
+}
+
+/* Lists what a link had the last time; false when nothing is saved. */
+static bool list_saved(const ft_engine_api *engine, int link, br_replay_describe describe) {
+  char path[1024];
+  int count;
+  saved_path(engine, g_links[link], path, sizeof(path));
+  run *runs = load_runs(path, &count);
+  if (!runs) return false;
+  list_found(runs, count, link, describe);
+  free(runs);
+  return true;
+}
+
+/* Saves the ghosts of the links looked up, one link after another, while nothing else is downloading. */
+static void save_step(const ft_engine_api *engine) {
+  if (g_save_job && atomic_load(&g_save_job->state) == JOB_DONE) {
+    if (!g_save_job->ok) g_save_next = g_link_count; /* (the rest the next time the file is opened) */
+    drop_job(&g_save_job);
+  }
+  if (!g_keep || g_save_job || g_list_job || g_fetch_job || g_link_next < g_link_count || g_save_next >= g_link_count) return;
+  start_job(engine, &g_save_job, JOB_SAVE, g_links[g_save_next++], NULL, NULL);
+}
+
+/* Something the user waits for goes first; the link is gone on with afterwards. */
+static void save_pause(void) {
+  if (g_save_job) --g_save_next;
+  drop_job(&g_save_job);
 }
 
 /* --- link files --- */
@@ -1344,6 +1632,7 @@ typedef struct link_file {
 static link_file g_files[MAX_LINK_FILES];
 static int g_file_count;
 static int g_file_run = -1; /* a file to search, picked outside the window (the file dialog's answer) */
+static bool g_file_refresh;
 
 static void links_free(char ***links, int *count) {
   for (int i = 0; i < *count; ++i) free((*links)[i]);
@@ -1500,11 +1789,14 @@ static void file_opened(void *user, const char *path) {
 }
 
 /* Starts looking up links; what was listed before goes. */
-static void search_links(char *const *links, int count) {
+static void search_links(char *const *links, int count, bool keep, bool refresh) {
   drop_job(&g_list_job);
+  drop_job(&g_save_job);
   links_free(&g_links, &g_link_count);
   for (int i = 0; i < count; ++i) links_add(&g_links, &g_link_count, links[i], strlen(links[i]));
-  g_link_next = g_link_failed = g_found_count = 0;
+  g_link_next = g_link_failed = g_found_count = g_save_next = 0;
+  g_keep = keep;
+  g_refresh = refresh;
   g_many = count > 1;
   g_maps_message[0] = 0;
   memset(&g_clicked, 0, sizeof(g_clicked));
@@ -1518,8 +1810,10 @@ static void files_row(const ft_engine_api *engine) {
     if (i) igSameLine(0.f, 6.f);
     if (i && igGetContentRegionAvail().x < igCalcTextSize(g_files[i].name, NULL, false, -1.f).x + 16.f) igNewLine();
     if (igSmallButton(g_files[i].name)) g_file_run = i;
-    if (igIsItemHovered(0)) igSetTooltip("%d link%s. Right-click to remove.", g_files[i].count, g_files[i].count == 1 ? "" : "s");
+    if (igIsItemHovered(0)) igSetTooltip("%d link%s. Right-click to update or remove.", g_files[i].count, g_files[i].count == 1 ? "" : "s");
     if (igBeginPopupContextItem("file", ImGuiPopupFlags_MouseButtonRight)) {
+      if (igMenuItem_Bool("Update", NULL, false, true)) g_file_run = i, g_file_refresh = true;
+      if (igIsItemHovered(0)) igSetTooltip("Looks for new runs.");
       if (igMenuItem_Bool("Remove", NULL, false, true)) removed = i;
       igEndPopup();
     }
@@ -1567,8 +1861,15 @@ bool br_replay_maps(const ft_engine_api *engine, br_replay_describe describe, un
   files_load(engine);
   if (g_list_job && atomic_load(&g_list_job->state) == JOB_DONE) {
     job *j = g_list_job;
-    if (j->ok) list_found(j, describe);
-    else {
+    const int link = g_link_next - 1;
+    if (j->ok) {
+      if (g_keep) {
+        char path[1024];
+        saved_path(engine, g_links[link], path, sizeof(path));
+        save_runs(path, j->runs, j->run_count);
+      }
+      list_found(j->runs, j->run_count, link, describe);
+    } else if (!g_keep || !list_saved(engine, link, describe)) {
       ++g_link_failed;
       snprintf(g_maps_message, sizeof(g_maps_message), "%s", j->message[0] ? j->message : "The search failed.");
     }
@@ -1610,14 +1911,18 @@ bool br_replay_maps(const ft_engine_api *engine, br_replay_describe describe, un
   files_row(engine);
   if (go && g_link[0] && !g_fetch_job) {
     char *const one = g_link;
-    search_links(&one, 1);
+    search_links(&one, 1, false, false);
   }
-  if (g_file_run >= 0 && g_file_run < g_file_count && !g_fetch_job) search_links(g_files[g_file_run].links, g_files[g_file_run].count);
-  if (!g_fetch_job) g_file_run = -1;
-  if (!g_list_job && !g_fetch_job && g_link_next < g_link_count) {
-    start_job(engine, &g_list_job, JOB_LIST, g_links[g_link_next], NULL, NULL);
-    ++g_link_next;
+  if (g_file_run >= 0 && g_file_run < g_file_count && !g_fetch_job)
+    search_links(g_files[g_file_run].links, g_files[g_file_run].count, true, g_file_refresh);
+  if (!g_fetch_job) g_file_run = -1, g_file_refresh = false;
+  for (int read = 0; read < 10 && !g_list_job && !g_fetch_job && g_link_next < g_link_count; ++read) { /* (a few a frame) */
+    const int link = g_link_next++;
+    if (g_keep && !g_refresh && list_saved(engine, link, describe)) continue;
+    start_job(engine, &g_list_job, JOB_LIST, g_links[link], NULL, NULL);
+    break;
   }
+  save_step(engine);
 
   const bool searching = g_list_job || g_link_next < g_link_count;
   if (g_fetch_job) show_progress(g_fetch_job);
@@ -1628,6 +1933,11 @@ bool br_replay_maps(const ft_engine_api *engine, br_replay_describe describe, un
     if (igIsItemHovered(0)) igSetTooltip("%s", g_maps_message);
   } else if (g_maps_message[0]) igTextWrapped("%s", g_maps_message);
   else if (g_found_count > 0) igText("%d runs. Click one to open it.", g_found_count);
+
+  if (g_save_job && !g_fetch_job && g_found_count > 0 && atomic_load(&g_save_job->stage) == STAGE_GHOST) {
+    igSameLine(0.f, 8.f);
+    igText("Saving replays, link %d of %d...", g_save_next, g_link_count);
+  }
 
   static char filter[64];
   if (g_many && g_found_count > 0) {
@@ -1666,7 +1976,8 @@ bool br_replay_maps(const ft_engine_api *engine, br_replay_describe describe, un
       g_clicked = *clicked;
       const br_replay_target t = {.bike_code = g_clicked.bike_code, .level_name = g_clicked.level_name, .bike_name = g_clicked.bike_name};
       g_maps_message[0] = 0;
-      start_job(engine, &g_fetch_job, JOB_FETCH, "", &t, &g_clicked.run);
+      save_pause();
+      start_job(engine, &g_fetch_job, JOB_FETCH, g_links[g_clicked.link], &t, &g_clicked.run);
     }
   }
   if (back) {
@@ -1693,6 +2004,7 @@ static void add_waiting(const ft_engine_api *engine, const br_replay_target *tar
 
 void br_replay_ui(const ft_engine_api *engine, const br_replay_target *target, unsigned opens) {
   add_waiting(engine, target, opens);
+  save_step(engine);
   if (g_open_popup) igOpenPopup_Str("Replay", 0);
   g_open_popup = false;
   bool open = true;
