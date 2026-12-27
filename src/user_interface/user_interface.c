@@ -1441,7 +1441,7 @@ void camera_init(camera_t *camera) {
 }
 
 bool ui_mouse_turns_field(const ui_handler_t *ui) {
-  return engine_input_mouse_x_field() >= 0 && ui->mouse_axis_enabled && keybinds_scheme(&ui->keybinds) == CONTROLS_NUDGE;
+  return engine_input_mouse_x_field() >= 0 && ui->mouse_axis_enabled && keybinds_scheme(&ui->keybinds) != CONTROLS_CONTROLLER;
 }
 
 void ui_init_config(ui_handler_t *ui) {

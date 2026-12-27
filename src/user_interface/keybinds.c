@@ -322,7 +322,7 @@ static void set_action_info(keybind_manager_t *kb, action_t action, const char *
 void keybinds_init(keybind_manager_t *manager) {
   memset(manager, 0, sizeof(keybind_manager_t));
   manager->action_count = ACTION_ENGINE_COUNT;
-  manager->scheme = CONTROLS_NUDGE;
+  manager->scheme = CONTROLS_KEYBOARD;
 
   // Initialize Action Infos
   set_action_info(manager, ACTION_PLAY_PAUSE, "play_pause", "Play/Pause", "Playback");
@@ -877,7 +877,7 @@ static const char *render_scheme_section(ui_handler_t *ui) {
 
   static const char *const names[CONTROLS_COUNT] = {"Keyboard", "Nudge", "Controller"};
   static const char *const tips[CONTROLS_COUNT] = {
-      "Hold a key to tilt all the way; let go and the tilt is 0.",
+      "Hold a key to tilt all the way; let go and the tilt is 0. The mouse can tilt too.",
       "Each press adds to the tilt and it stays there. The mouse can tilt too.",
       "The left stick tilts. The keyboard still works for everything else.",
   };
@@ -905,7 +905,7 @@ static const char *render_scheme_section(ui_handler_t *ui) {
   }
   const control_scheme_t scheme = manager->scheme;
 
-  if (scheme == CONTROLS_NUDGE) {
+  if (scheme != CONTROLS_CONTROLLER) {
     if (igCheckbox("Tilt with the mouse while recording", &ui->mouse_axis_enabled)) config_save(ui);
     if (igIsItemHovered(0))
       igSetTooltip("Moving the mouse left tilts one way and right the other, from what it is when recording\n"

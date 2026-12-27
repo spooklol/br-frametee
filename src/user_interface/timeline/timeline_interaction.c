@@ -1205,6 +1205,13 @@ int interaction_savestate_global_tick(const timeline_state_t *ts) {
   return ts->savestate_tick + ts->groups[ts->savestate_group]->start_offset;
 }
 
+// Where the mouse starts from in a field that is at `value`. With the Keyboard scheme a field turned all the
+// way was a held key, which would otherwise stay down for good.
+static double mouse_start(const ui_handler_t *ui, const ft_input_field *field, float value) {
+  const bool key = keybinds_scheme(&ui->keybinds) == CONTROLS_KEYBOARD && (value >= field->max_float || value <= field->min_float);
+  return key ? 0.0 : value;
+}
+
 // Remembers where the selected track's playhead is. Nothing on the timeline changes.
 void interaction_save_state(timeline_state_t *ts) {
   if (!interaction_savestates_available(ts)) return;
@@ -1226,7 +1233,8 @@ void interaction_save_state(timeline_state_t *ts) {
       ts->savestate_mouse = ui->mouse_axis_value;
     } else {
       const input_record_t in = model_get_input_at_tick(ts, track, ts->savestate_tick > 0 ? ts->savestate_tick - 1 : 0);
-      ts->savestate_mouse = engine_input_get_float(&ui->gfx_handler->game_host, &in, mouse_field);
+      game_host_t *host = &ui->gfx_handler->game_host;
+      ts->savestate_mouse = mouse_start(ui, &game_input_schema(host)->fields[mouse_field], engine_input_get_float(host, &in, mouse_field));
     }
   }
 }
@@ -1437,12 +1445,13 @@ void interaction_update_recording_input(ui_handler_t *ui) {
 
   const int mouse_field = engine_input_mouse_x_field();
   const control_scheme_t scheme = keybinds_scheme(kb);
-  const bool absolute = mouse_field >= 0 && scheme != CONTROLS_NUDGE;
+  const bool tilt_left = scheme == CONTROLS_KEYBOARD && accept_game_controls && keybinds_is_action_down(kb, ACTION_KEYS_TILT_LEFT);
+  const bool tilt_right = scheme == CONTROLS_KEYBOARD && accept_game_controls && keybinds_is_action_down(kb, ACTION_KEYS_TILT_RIGHT);
 
   for (uint32_t i = 0; i < control_count; ++i) {
     const ft_input_control *control = &schema->controls[i];
     if (control->field >= schema->field_count) continue;
-    if (absolute && (int)control->field == mouse_field) continue; // (nudges, which are the other scheme's)
+    if (scheme != CONTROLS_NUDGE && (int)control->field == mouse_field) continue; // (nudges, which are the other scheme's)
     const action_t action = keybinds_game_action(i);
     const bool active = accept_game_controls &&
                         ((control->flags & FT_CONTROL_PRESSED) ? pressed_this_call && keybinds_is_action_pressed(kb, action, false)
@@ -1464,17 +1473,16 @@ void interaction_update_recording_input(ui_handler_t *ui) {
   // to it before the field moves again. A key that changes the field (a nudge) moves that position
   // to the field's new value.
   if (mouse_field >= 0 && (uint32_t)mouse_field < schema->field_count) {
+    const bool absolute = scheme != CONTROLS_NUDGE && (tilt_left || tilt_right || !ui_mouse_turns_field(ui));
     if (absolute && !interaction_cursor_held_by_take(ts)) {
       // The stick or the held keys: the field is where they are now and 0 when they are let go. Never
-      // relative to anything, so a savestate needs nothing put back.
+      // relative to anything, so a savestate needs nothing put back. The mouse goes on from 0 after a key.
       const ft_input_field *field = &schema->fields[mouse_field];
-      float push = 0.f;
-      if (scheme == CONTROLS_CONTROLLER) push = input_stick_x();
-      else if (accept_game_controls)
-        push = (keybinds_is_action_down(kb, ACTION_KEYS_TILT_RIGHT) ? 1.f : 0.f) - (keybinds_is_action_down(kb, ACTION_KEYS_TILT_LEFT) ? 1.f : 0.f);
+      const float push = scheme == CONTROLS_CONTROLLER ? input_stick_x() : (tilt_right ? 1.f : 0.f) - (tilt_left ? 1.f : 0.f);
       const float value = 0.f - roundf(push * field->max_float * 1000.f) / 1000.f;
       if (value != engine_input_get_float(host, &rebuilt, mouse_field)) engine_input_set_float(host, &rebuilt, mouse_field, value);
-      ui->mouse_axis_value = value;
+      ui->mouse_axis_value = scheme == CONTROLS_CONTROLLER ? value : 0.0;
+      ui->mouse_axis_written = engine_input_get_float(host, &rebuilt, mouse_field);
       ui->mouse_axis_synced = true;
     } else if (!ui_mouse_turns_field(ui) || interaction_cursor_held_by_take(ts)) {
       ui->mouse_axis_synced = false; // (picked up again from the field afterwards)
@@ -1482,7 +1490,7 @@ void interaction_update_recording_input(ui_handler_t *ui) {
       const ft_input_field *field = &schema->fields[mouse_field];
       const float current = engine_input_get_float(host, &rebuilt, mouse_field);
       if (!ui->mouse_axis_synced || current != ui->mouse_axis_written) {
-        ui->mouse_axis_value = current;
+        ui->mouse_axis_value = mouse_start(ui, field, current);
         ui->mouse_axis_synced = true;
       }
       ui->mouse_axis_value -= ui->mouse_axis_pending * ui->mouse_axis_sens / 100.0;
