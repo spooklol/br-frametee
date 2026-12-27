@@ -629,6 +629,7 @@ static bool g_apk_rounds_tilt;
 static bool g_project_tilt; /* a project's data was just read: the level opening next is its own */
 static bool g_project_fits; /* br_edit_project_refused: the project opening next may ride as the imported game */
 #define BR_VERSION_SIZE 24
+static char g_uploaded_code[8]; /* the share code this project's level was uploaded under, "" when it was not */
 static char g_project_version[BR_VERSION_SIZE]; /* the game version the open project is for, "" when not known */
 
 static void load_apk_version(const ft_engine_api *engine) {
@@ -656,6 +657,7 @@ static void level_opened(ft_game *game, ft_level *level) {
   if (!g_project_tilt) {
     br_set_tilt_rounding(g_apk_rounds_tilt);
     snprintf(g_project_version, sizeof(g_project_version), "%.23s", g_apk_version);
+    g_uploaded_code[0] = '\0';
   }
   g_project_tilt = false;
 }
@@ -3982,7 +3984,8 @@ static void game_destroy(ft_game *game) {
  * Version 6 is the same with the Phase Monster Plane bike in slot 4: they start at slot 5. Version 7 adds the
  * Phase Magnet Plane bike in slot 5: they start at slot 6. Version 8 adds u8 tilt rounding (br_set_tilt_rounding)
  * at the end; a project from before it was made without.
- * Version 9 adds the game version it was made with, 24 bytes padded with zeros, at the end. */
+ * Version 9 adds the game version it was made with, 24 bytes padded with zeros, at the end. Version 10, only
+ * written for a level uploaded with the track editor, has its share code (8 bytes) after the ghost hanging fix. */
 
 #define BR_MAX_TRACK_BIKES 256
 
@@ -4053,7 +4056,7 @@ static void put_bike_stats(byte_writer *w, const br_bike_params *b) {
 static size_t project_save(ft_game *game, void *out, size_t out_size) {
   byte_writer w = {(uint8_t *)out, 0, out ? out_size : 0};
   put(&w, "BRPJ", 4);
-  put_u32(&w, 9);
+  put_u32(&w, g_uploaded_code[0] ? 10 : 9);
   const ft_engine_api *api = game ? game->engine : NULL;
   uint32_t count = 0;
   const size_t count_at = w.size;
@@ -4086,6 +4089,7 @@ static size_t project_save(ft_game *game, void *out, size_t out_size) {
   }
   const uint8_t hanging_fix = br_hanging_fix();
   put(&w, &hanging_fix, 1);
+  if (g_uploaded_code[0]) put(&w, g_uploaded_code, sizeof(g_uploaded_code));
   const uint8_t tilt_rounding = br_tilt_rounding();
   put(&w, &tilt_rounding, 1);
   char made_with[BR_VERSION_SIZE] = {0};
@@ -4175,6 +4179,7 @@ static bool project_load(ft_game *game, const void *data, size_t size) {
   const bool fits = g_project_fits;
   g_project_fits = false;
   g_project_tilt = true;
+  g_uploaded_code[0] = '\0';
   br_set_tilt_rounding(fits && g_apk_rounds_tilt);
   snprintf(g_project_version, sizeof(g_project_version), "%.23s", fits ? g_apk_version : "");
   if (!data || size < 8 || memcmp(data, "BRPJ", 4) != 0) return false;
@@ -4182,7 +4187,7 @@ static bool project_load(ft_game *game, const void *data, size_t size) {
   const uint32_t version = take_u32(&r);
   if (version < 4) br_set_hanging_fix(false); /* saved before 8.33.0 */
   if (version == 1) return true; /* saved before bikes were kept: nothing to check */
-  if (version < 2 || version > 9) return false;
+  if (version < 2 || version > 10) return false;
   /* saved before fixed bikes were added: its own custom bikes (from slot 1 before version 5, 4 in version 5,
    * 5 in version 6) move up to slot BR_CUSTOM_FIXED */
   g_custom_from = version < 5 ? 1 : version == 5 ? 4 : version == 6 ? 5 : BR_CUSTOM_FIXED;
@@ -4214,6 +4219,10 @@ static bool project_load(ft_game *game, const void *data, size_t size) {
     uint8_t hanging_fix = 1;
     take(&r, &hanging_fix, 1);
     br_set_hanging_fix(hanging_fix != 0);
+  }
+  if (version >= 10) {
+    take(&r, g_uploaded_code, sizeof(g_uploaded_code));
+    g_uploaded_code[6] = '\0';
   }
   if (version >= 8) {
     uint8_t tilt_rounding = 0;
@@ -4253,7 +4262,7 @@ FT_GAME_EXPORT bool br_edit_project_refused(const void *data, size_t size, const
   if (g_apk_version[0]) snprintf(yours, sizeof(yours), "Your imported APK is %s.", g_apk_version);
   else snprintf(yours, sizeof(yours), "The version of your imported APK is not known (it is %s 8.33.0).", g_apk_rounds_tilt ? "at least" : "older than");
 
-  if (version == 9 && p[size - BR_VERSION_SIZE]) {
+  if (version >= 9 && p[size - BR_VERSION_SIZE]) {
     char made_with[BR_VERSION_SIZE];
     memcpy(made_with, p + size - BR_VERSION_SIZE, sizeof(made_with));
     made_with[sizeof(made_with) - 1] = '\0';
@@ -4267,7 +4276,7 @@ FT_GAME_EXPORT bool br_edit_project_refused(const void *data, size_t size, const
   }
 
   /* before version 8 no project was made with the rounding */
-  const bool rounded = version == 9 ? p[size - BR_VERSION_SIZE - 1] != 0 : version == 8 && p[size - 1] != 0;
+  const bool rounded = version >= 9 ? p[size - BR_VERSION_SIZE - 1] != 0 : version == 8 && p[size - 1] != 0;
   bool fits = rounded == g_apk_rounds_tilt;
   if (!fits) {
     fits = true;
@@ -5419,6 +5428,61 @@ FT_GAME_EXPORT bool br_edit_set_level_track(ft_level *level, const void *bytes, 
   if (api && api->invalidate_simulation) api->invalidate_simulation(0);
   if (api && api->mark_dirty) api->mark_dirty();
   return true;
+}
+
+/* The best time a run in the timeline finishes the level in, in seconds; 0 when none does. Not with the custom
+ * bikes, which can get through what the game's cannot. */
+FT_GAME_EXPORT float br_edit_best_time(void) {
+  ft_game *game = g_edit_game;
+  const ft_engine_api *api = game ? game->engine : NULL;
+  if (!api || !api->timeline_world_count || !api->timeline_world_info || !api->timeline_player_track) return 0.f;
+  int32_t best = -1;
+  for (uint32_t wi = 0; wi < api->timeline_world_count(); ++wi) {
+    ft_timeline_world_info info = {.struct_size = sizeof(info)};
+    if (!api->timeline_world_info(wi, &info)) continue;
+    for (uint32_t k = 0; k < info.player_count; ++k) {
+      const int32_t track = api->timeline_player_track(wi, k);
+      if (track < 0 || bike_is_custom(track_bike(game, track))) continue;
+      const int32_t finish = track_finish_tick(game, track);
+      if (finish > 1 && (best < 0 || finish < best)) best = finish;
+    }
+  }
+  return best < 0 ? 0.f : (float)(game_time_ticks(best) / (double)BR_TICKS_PER_SECOND);
+}
+
+/* The share code this project's level is uploaded under, "" when it is not yet. */
+FT_GAME_EXPORT const char *br_edit_uploaded_code(void) { return g_uploaded_code; }
+
+/* Uploads `level` as it is now with `best` as its best time, which the stars go by (gold is within 3% of it),
+ * in the layout breaddev's level editor writes. */
+FT_GAME_EXPORT bool br_edit_upload(const ft_level *level, float best, bool overwrite) {
+  if (!g_edit_game || !level || !(best > 0.f) || level->track.seg_count <= 0 || (overwrite && !g_uploaded_code[0])) return false;
+  const br_track *t = &level->track;
+  byte_writer w = {0};
+  w.cap = 40 + (size_t)t->seg_count * 16;
+  w.out = (uint8_t *)malloc(w.cap);
+  if (!w.out) return false;
+  const float head[10] = {36.f, 0.f, best, best * 1.6f, best * 1.3f, best * 1.03f, t->start.x, t->start.y, t->finish.x, t->finish.y};
+  for (int32_t i = 0; i < 10 + t->seg_count * 4; ++i) {
+    uint32_t v = 5; /* the layout's version, a whole number */
+    const float f = i < 10 ? head[i] : ((const float *)&t->segs[(i - 10) / 4])[(i - 10) % 4];
+    if (i != 1) memcpy(&v, &f, 4);
+    const uint8_t be[4] = {(uint8_t)(v >> 24), (uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v};
+    put(&w, be, 4);
+  }
+  const bool ok = br_ucl_upload(g_edit_game->engine, w.out, w.size, overwrite ? g_uploaded_code : NULL);
+  free(w.out);
+  return ok;
+}
+
+/* br_ucl_upload_poll, keeping the code of a level that arrived with the project. */
+FT_GAME_EXPORT int br_edit_upload_poll(char *text, size_t size) {
+  const int state = br_ucl_upload_poll(text, size);
+  if (state == 2) {
+    snprintf(g_uploaded_code, sizeof(g_uploaded_code), "%.7s", text);
+    if (g_edit_game && g_edit_game->engine->mark_dirty) g_edit_game->engine->mark_dirty();
+  }
+  return state;
 }
 
 static const ft_game_module kModule = {

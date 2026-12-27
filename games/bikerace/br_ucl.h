@@ -29,6 +29,12 @@ const char *br_ucl_title(const char *id);
 /* A UCL's 6-character share code (like "zt4c0h") when it is known, or NULL. */
 const char *br_ucl_code(const char *id);
 
+/* Sends a level (.brtrack bytes) to breaddev's server, as its level editor does: as a new level or, with
+ * a share code, in place of that one. False when one is still on its way. */
+bool br_ucl_upload(const ft_engine_api *engine, const void *bytes, size_t size, const char *overwrite);
+/* 0 nothing, 1 on its way, 2 done (text is the share code), -1 failed (text is why). The last two are told once. */
+int br_ucl_upload_poll(char *text, size_t size);
+
 /* Releases the thumbnails' textures. */
 void br_ucl_shutdown(const ft_engine_api *engine);
 

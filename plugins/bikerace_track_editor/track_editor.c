@@ -55,6 +55,10 @@ typedef struct level_mirror {
 } level_mirror;
 
 typedef bool (*set_track_fn)(void *level, const void *bytes, size_t size, ft_world *initial);
+typedef float (*best_time_fn)(void);
+typedef const char *(*uploaded_code_fn)(void);
+typedef bool (*upload_fn)(const void *level, float best, bool overwrite);
+typedef int (*upload_poll_fn)(char *text, size_t size);
 
 /* ---- state -------------------------------------------------------------------------------------- */
 
@@ -70,11 +74,14 @@ enum { TOOL_SELECT, TOOL_DRAW, TOOL_BEND, TOOL_CIRCLE, TOOL_COUNT };
 static const char *const kToolNames[TOOL_COUNT] = {"Select  Q", "Draw  E", "Bend  B", "Circle  G"};
 static const ImGuiKey kToolKeys[TOOL_COUNT] = {ImGuiKey_Q, ImGuiKey_E, ImGuiKey_B, ImGuiKey_G};
 static const char *const kToolHelp[TOOL_COUNT] = {
-    "Drag a point, a line, the start (green dot) or the finish. Click selects, Shift adds, drag on empty space "
-    "box-selects. Delete removes the selection.",
-    "Click, click, click: each click adds a line. Right click, Esc or clicking the last point again stops. "
-    "Shift locks the angle to 15 degree steps. Left to right is ground, right to left is ceiling.",
-    "Drag a line, or the point where two lines meet: it bends into a curve through the mouse. The far ends stay put.",
+    "Drag a point, a line, the start (green dot) or the finish; drag on empty space to box-select.\n"
+    "Click selects, Shift adds, double-click takes every line joined to it. Alt while dragging leaves a copy.\n"
+    "Arrows nudge (Shift: further), R turns by 15 degrees (Shift: back), M mirrors, F flips.\n"
+    "Ctrl+A all, Ctrl+C / X / V copy, cut and paste at the mouse, Ctrl+D duplicate, Delete.",
+    "Each click adds a line. Right click, Esc or clicking the last point again stops.\n"
+    "Shift locks the angle to 15 degree steps, Backspace takes the last line back.\n"
+    "Left to right is ground, right to left is ceiling.",
+    "Drag a line, or the point where two lines meet: it bends into a curve through the mouse.",
     "Click two points (opposite sides of the circle), move round to sweep the arc, click to finish. Esc cancels.",
 };
 
@@ -85,12 +92,18 @@ typedef struct plugin {
   const tas_api_t *api;
   bool show_window;
   bool edit;
-  bool keys_claimed;
+  int keys_claimed; /* how many: 0 without the editor, more while Ctrl is held */
   bool snap_ends, snap_grid;
   float grid, piece;
   int tool;
 
   set_track_fn set_track;
+  best_time_fn best_time;
+  uploaded_code_fn uploaded_code;
+  upload_fn upload;
+  upload_poll_fn upload_poll;
+  float upload_time;
+  bool uploading;
   const level_mirror *lvl;
   const uint8_t *lvl_raw;
   br_vec origin;
@@ -125,6 +138,9 @@ typedef struct plugin {
   br_vec ring_pt;
   int hover_seg;
   float px;
+
+  seg *clip; /* copied lines */
+  int clip_n;
 
   char status[300];
   vec2 *pts;
@@ -280,12 +296,13 @@ static void reset_tools(plugin *p) {
   p->drag = DRAG_NONE;
 }
 
-static set_track_fn find_set_track(void) {
+typedef void (*any_fn)(void);
+static any_fn module_fn(const char *name) {
 #ifdef _WIN32
   HMODULE m = GetModuleHandleA("bikerace.dll");
-  return m ? (set_track_fn)(void (*)(void))GetProcAddress(m, "br_edit_set_level_track") : NULL;
+  return m ? (any_fn)(void (*)(void))GetProcAddress(m, name) : NULL;
 #else
-  return (set_track_fn)dlsym(RTLD_DEFAULT, "br_edit_set_level_track");
+  return (any_fn)dlsym(RTLD_DEFAULT, name);
 #endif
 }
 
@@ -300,7 +317,13 @@ static void attach(plugin *p) {
     if (l) read_bytes(p, l->raw, l->raw_size);
   }
   if (l) p->origin = l->origin;
-  if (!p->set_track) p->set_track = find_set_track();
+  if (!p->set_track) {
+    p->set_track = (set_track_fn)module_fn("br_edit_set_level_track");
+    p->best_time = (best_time_fn)module_fn("br_edit_best_time");
+    p->uploaded_code = (uploaded_code_fn)module_fn("br_edit_uploaded_code");
+    p->upload = (upload_fn)module_fn("br_edit_upload");
+    p->upload_poll = (upload_poll_fn)module_fn("br_edit_upload_poll");
+  }
 }
 
 /* ---- changes, through the level and the editor's undo history ---------------------------------- */
@@ -565,6 +588,110 @@ static void flip_selection(plugin *p) {
   end_edit(p, e, c == 1 ? "flipped a line" : "flipped lines");
 }
 
+/* Adds copies of lines, moved by `off`, and selects them alone. */
+static void add_copies(plugin *p, const seg *s, int count, br_vec off, const char *what) {
+  if (count <= 0 || !reserve(p, p->n + count)) return;
+  pending e = begin_edit(p);
+  clear_sel(p);
+  for (int i = 0; i < count; ++i) {
+    p->segs[p->n] = (seg){s[i].ax + off.x, s[i].ay + off.y, s[i].bx + off.x, s[i].by + off.y};
+    p->sel[p->n++] = 1;
+  }
+  end_edit(p, e, what);
+}
+
+static seg *selected_segs(const plugin *p, int *count) {
+  *count = 0;
+  seg *s = (seg *)malloc(sizeof(seg) * (size_t)(p->n + 1));
+  for (int i = 0; s && i < p->n; ++i)
+    if (p->sel[i]) s[(*count)++] = p->segs[i];
+  return s;
+}
+
+static void copy_selection(plugin *p) {
+  int count;
+  seg *s = selected_segs(p, &count);
+  if (!count) {
+    free(s);
+    return;
+  }
+  free(p->clip);
+  p->clip = s, p->clip_n = count;
+  set_status(p, "copied %d line%s", count, count == 1 ? "" : "s");
+}
+
+/* The selection's (or any lines') box. */
+static bool box_of(const seg *s, const uint8_t *only, int n, br_vec *lo, br_vec *hi) {
+  *lo = (br_vec){INFINITY, INFINITY}, *hi = (br_vec){-INFINITY, -INFINITY};
+  for (int i = 0; i < n; ++i) {
+    if (only && !only[i]) continue;
+    *lo = (br_vec){fminf(lo->x, fminf(s[i].ax, s[i].bx)), fminf(lo->y, fminf(s[i].ay, s[i].by))};
+    *hi = (br_vec){fmaxf(hi->x, fmaxf(s[i].ax, s[i].bx)), fmaxf(hi->y, fmaxf(s[i].ay, s[i].by))};
+  }
+  return hi->x >= lo->x;
+}
+
+static void duplicate_selection(plugin *p) {
+  int count;
+  seg *s = selected_segs(p, &count);
+  const float step = p->snap_grid && p->grid > 0.f ? p->grid : 0.5f;
+  add_copies(p, s, count, (br_vec){step, step}, "duplicated");
+  free(s);
+}
+
+static void nudge_selection(plugin *p, float dx, float dy) {
+  if (!sel_count(p)) return;
+  pending e = begin_edit(p);
+  for (int i = 0; i < p->n; ++i)
+    if (p->sel[i]) p->segs[i].ax += dx, p->segs[i].bx += dx, p->segs[i].ay += dy, p->segs[i].by += dy;
+  end_edit(p, e, "moved lines");
+}
+
+/* Turns the selection about the middle of its box. */
+static void turn_selection(plugin *p, float degrees) {
+  br_vec lo, hi;
+  if (!box_of(p->segs, p->sel, p->n, &lo, &hi)) return;
+  const br_vec c = {(lo.x + hi.x) * .5f, (lo.y + hi.y) * .5f};
+  const float ca = cosf(degrees * PI_F / 180.f), sa = sinf(degrees * PI_F / 180.f);
+  pending e = begin_edit(p);
+  for (int i = 0; i < p->n; ++i)
+    for (int k = 0; k < 2 && p->sel[i]; ++k) {
+      const br_vec v = end_of(&p->segs[i], k);
+      set_end(&p->segs[i], k, (br_vec){c.x + (v.x - c.x) * ca - (v.y - c.y) * sa, c.y + (v.x - c.x) * sa + (v.y - c.y) * ca});
+    }
+  char what[48];
+  snprintf(what, sizeof(what), "turned %.0f degrees", degrees);
+  end_edit(p, e, what);
+}
+
+/* Left and right swapped about the middle; each line's ends too, so ground stays ground. */
+static void mirror_selection(plugin *p) {
+  br_vec lo, hi;
+  if (!box_of(p->segs, p->sel, p->n, &lo, &hi)) return;
+  const float sum = lo.x + hi.x;
+  pending e = begin_edit(p);
+  for (int i = 0; i < p->n; ++i)
+    if (p->sel[i]) p->segs[i] = (seg){sum - p->segs[i].bx, p->segs[i].by, sum - p->segs[i].ax, p->segs[i].ay};
+  end_edit(p, e, "mirrored");
+}
+
+/* Selects every line joined end to end with the selected ones. */
+static void select_joined(plugin *p) {
+  for (bool more = true; more;) {
+    more = false;
+    for (int i = 0; i < p->n; ++i) {
+      if (p->sel[i] != 1) continue;
+      p->sel[i] = 2; /* its neighbours are looked for once */
+      for (int k = 0; k < 2; ++k) {
+        const br_vec v = end_of(&p->segs[i], k);
+        for (int j = 0; j < p->n; ++j)
+          if (!p->sel[j] && (dist(v, end_of(&p->segs[j], 0)) < 1e-4f || dist(v, end_of(&p->segs[j], 1)) < 1e-4f)) p->sel[j] = 1, more = true;
+      }
+    }
+  }
+  for (int i = 0; i < p->n; ++i) p->sel[i] = p->sel[i] != 0;
+}
+
 /* ---- view and mouse ----------------------------------------------------------------------------- */
 
 static void to_view(const plugin *p, br_vec g, vec2 out) {
@@ -642,6 +769,17 @@ static br_vec snapped(plugin *p, br_vec q, const end_ref *ex, int exn, bool skip
   }
   if (p->snap_grid && p->grid > 0.f) return (br_vec){roundf(q.x / p->grid) * p->grid, roundf(q.y / p->grid) * p->grid};
   return q;
+}
+
+/* The copied lines, their leftmost point at the mouse. */
+static void paste(plugin *p) {
+  if (!p->clip_n) return;
+  br_vec from = {INFINITY, 0.f};
+  for (int i = 0; i < p->clip_n; ++i)
+    for (int k = 0; k < 2; ++k)
+      if (end_of(&p->clip[i], k).x < from.x) from = end_of(&p->clip[i], k);
+  const br_vec to = snapped(p, p->mouse, NULL, 0, false);
+  add_copies(p, p->clip, p->clip_n, (br_vec){to.x - from.x, to.y - from.y}, "pasted");
 }
 
 /* q turned round `from` to the nearest 15 degrees, keeping its distance. */
@@ -824,6 +962,12 @@ static void press(plugin *p) {
     return;
   }
   const int hit = nearest_seg(p, m);
+  if (hit >= 0 && igIsMouseDoubleClicked_Nil(ImGuiMouseButton_Left)) {
+    if (!shift) clear_sel(p);
+    p->sel[hit] = 1;
+    select_joined(p);
+    return;
+  }
   if (hit >= 0) {
     if (shift) {
       p->sel[hit] = !p->sel[hit];
@@ -875,7 +1019,12 @@ static void release(plugin *p) {
   p->drag = DRAG_NONE;
   switch (kind) {
   case DRAG_MOVE:
-    if (p->drag_moved && (p->drag_cur.x != 0.f || p->drag_cur.y != 0.f)) {
+    if (p->drag_moved && igGetIO_Nil()->KeyAlt) {
+      int count;
+      seg *s = selected_segs(p, &count);
+      add_copies(p, s, count, p->drag_cur, "copied lines");
+      free(s);
+    } else if (p->drag_moved && (p->drag_cur.x != 0.f || p->drag_cur.y != 0.f)) {
       pending e = begin_edit(p);
       for (int i = 0; i < p->n; ++i)
         if (p->sel[i]) {
@@ -965,10 +1114,14 @@ static void hover(plugin *p) {
 }
 
 static void claim_keys(plugin *p, bool on) {
-  if (on == p->keys_claimed || !p->api->claim_viewport_keys) return;
-  static const int keys[] = {ImGuiKey_Delete};
-  p->api->claim_viewport_keys(keys, on ? 1 : 0);
-  p->keys_claimed = on;
+  /* the letters after the first ones only with Ctrl: alone some of them drive the bike */
+  static const int keys[] = {ImGuiKey_Delete, ImGuiKey_Backspace, ImGuiKey_LeftArrow, ImGuiKey_RightArrow, ImGuiKey_UpArrow, ImGuiKey_DownArrow,
+                             ImGuiKey_R, ImGuiKey_M, ImGuiKey_F, ImGuiKey_A, ImGuiKey_C, ImGuiKey_X, ImGuiKey_V, ImGuiKey_D};
+  const bool selected = on && sel_count(p) > 0;
+  const int count = !on ? 0 : igGetIO_Nil()->KeyCtrl ? 14 : selected ? 9 : 2; /* (the arrows and R, M, F only have a selection to work on) */
+  if (count == p->keys_claimed || !p->api->claim_viewport_keys) return;
+  p->api->claim_viewport_keys(keys, count);
+  p->keys_claimed = count;
 }
 
 static void set_tool(plugin *p, int t) {
@@ -992,7 +1145,41 @@ static void handle_viewport(plugin *p) {
       if (p->chain || p->circle_stage || p->drag != DRAG_NONE) reset_tools(p);
       else clear_sel(p);
     }
-    if (igIsKeyPressed_Bool(ImGuiKey_Delete, false) || igIsKeyPressed_Bool(ImGuiKey_Backspace, false)) delete_selection(p);
+    if (p->tool == TOOL_DRAW && p->chain && igIsKeyPressed_Bool(ImGuiKey_Backspace, false)) {
+      /* the chain's last line: the one that ends where the chain does (just added, so it is selected) */
+      int last = -1;
+      for (int i = 0; i < p->n && last < 0; ++i)
+        if (p->sel[i] && dist(end_of(&p->segs[i], 1), p->chain_pt) < 1e-4f) last = i;
+      if (last >= 0) {
+        const br_vec back = end_of(&p->segs[last], 0);
+        clear_sel(p);
+        p->sel[last] = 1;
+        delete_selection(p);
+        for (int i = 0; i < p->n; ++i) /* the line before it is the next to go */
+          if (dist(end_of(&p->segs[i], 1), back) < 1e-4f) {
+            p->sel[i] = 1;
+            break;
+          }
+        p->chain_pt = back;
+      } else p->chain = false;
+    } else if (igIsKeyPressed_Bool(ImGuiKey_Delete, false) || igIsKeyPressed_Bool(ImGuiKey_Backspace, false)) delete_selection(p);
+    if (p->drag == DRAG_NONE) {
+      const float step = (p->snap_grid && p->grid > 0.f ? p->grid : 0.05f) * (io->KeyShift ? 5.f : 1.f);
+      if (igIsKeyPressed_Bool(ImGuiKey_LeftArrow, true)) nudge_selection(p, -step, 0.f);
+      if (igIsKeyPressed_Bool(ImGuiKey_RightArrow, true)) nudge_selection(p, step, 0.f);
+      if (igIsKeyPressed_Bool(ImGuiKey_UpArrow, true)) nudge_selection(p, 0.f, step);
+      if (igIsKeyPressed_Bool(ImGuiKey_DownArrow, true)) nudge_selection(p, 0.f, -step);
+      if (igIsKeyPressed_Bool(ImGuiKey_R, true)) turn_selection(p, io->KeyShift ? -15.f : 15.f);
+      if (igIsKeyPressed_Bool(ImGuiKey_M, false)) mirror_selection(p);
+      if (igIsKeyPressed_Bool(ImGuiKey_F, false)) flip_selection(p);
+    }
+  }
+  if (p->mouse_in && !io->WantTextInput && io->KeyCtrl && !io->KeyAlt && !io->KeyShift && p->drag == DRAG_NONE) {
+    if (igIsKeyPressed_Bool(ImGuiKey_A, false) && p->n) reset_tools(p), memset(p->sel, 1, (size_t)p->n);
+    if (igIsKeyPressed_Bool(ImGuiKey_C, false)) copy_selection(p);
+    if (igIsKeyPressed_Bool(ImGuiKey_X, false)) copy_selection(p), delete_selection(p);
+    if (igIsKeyPressed_Bool(ImGuiKey_V, true)) reset_tools(p), paste(p);
+    if (igIsKeyPressed_Bool(ImGuiKey_D, true)) duplicate_selection(p);
   }
 
   /* a right click (not a pan) stops the chain or the circle */
@@ -1054,7 +1241,10 @@ static void draw(plugin *p) {
 
   const bool moving = p->drag == DRAG_MOVE && p->drag_moved;
   for (int i = 0; i < p->n; ++i)
-    if (p->sel[i]) seg_line(p, &p->segs[i], moving ? p->drag_cur : zero, sel, 3.f);
+    if (p->sel[i]) {
+      if (moving && igGetIO_Nil()->KeyAlt) seg_line(p, &p->segs[i], zero, hot, 3.f); /* the original stays */
+      seg_line(p, &p->segs[i], moving ? p->drag_cur : zero, sel, 3.f);
+    }
   if (p->hover_seg >= 0 && p->hover_seg < p->n) seg_line(p, &p->segs[p->hover_seg], zero, p->tool == TOOL_BEND ? faint : hot, 3.f);
 
   /* start and finish handles */
@@ -1151,6 +1341,50 @@ static void save_brtrack(plugin *p) {
   if (!p->api->save_file_dialog("Bike Race track", "brtrack", name, save_done, p)) set_status(p, "Could not open the save dialog.");
 }
 
+/* ---- uploading -------------------------------------------------------------------------------------- */
+
+static void upload_ui(plugin *p) {
+  char text[256];
+  const int state = p->uploading ? p->upload_poll(text, sizeof(text)) : 0;
+  if (state == 2) {
+    igSetClipboardText(text);
+    set_status(p, "Uploaded as %s (copied)", text);
+  } else if (state == -1) set_status(p, "%s", text);
+  if (state != 1) p->uploading = false;
+
+  igBeginDisabled(!p->upload || p->uploading);
+  if (igButton(p->uploading ? "Uploading...##upload" : "Upload##upload", (ImVec2){0, 0})) {
+    p->upload_time = p->best_time();
+    igOpenPopup_Str("upload", 0);
+  }
+  igEndDisabled();
+  if (igIsItemHovered(0)) igSetTooltip("Put the level on breaddev's server, to play it by its code.");
+  if (!igBeginPopup("upload", 0)) return;
+  const char *code = p->uploaded_code();
+  const char *problem = p->n == 0 ? "The level is empty."
+                        : p->start.x > p->finish.x && p->start.y > p->finish.y ? "The start is in the finish."
+                        : !(p->upload_time > 0.f) ? "Finish the level in the timeline first." : NULL;
+  if (problem) igTextColored((ImVec4){1.f, 0.5f, 0.3f, 1.f}, "%s", problem);
+  else {
+    igText("Best time %.3f", p->upload_time);
+    if (igIsItemHovered(0))
+      igSetTooltip("The fastest finished run in the timeline. Gold star: %.3f%s", p->upload_time * 1.03f,
+                   p->n > 3000 ? "\nOver 3000 lines: the level may run slowly on phones." : "");
+    int as = -1;
+    char label[48];
+    snprintf(label, sizeof(label), "Overwrite %s", code);
+    if (code[0] && igButton(label, (ImVec2){0, 0})) as = 1;
+    if (code[0]) igSameLine(0.f, -1.f);
+    if (igButton("Save as new", (ImVec2){0, 0})) as = 0;
+    if (as >= 0) {
+      p->uploading = p->upload(p->lvl, p->upload_time, as == 1);
+      set_status(p, "%s", p->uploading ? "" : "Could not start the upload.");
+      igCloseCurrentPopup();
+    }
+  }
+  igEndPopup();
+}
+
 /* ---- window ----------------------------------------------------------------------------------------- */
 
 static void window(plugin *p) {
@@ -1179,10 +1413,8 @@ static void window(plugin *p) {
     if (on) igPushStyleColor_Vec4(ImGuiCol_Button, (ImVec4){0.26f, 0.59f, 0.98f, 0.9f});
     if (igButton(kToolNames[t], (ImVec2){80.f, 28.f})) set_tool(p, t);
     if (on) igPopStyleColor(1);
+    if (igIsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) igSetTooltip("%s", kToolHelp[t]);
   }
-  igPushTextWrapPos(0.f);
-  igTextDisabled("%s", kToolHelp[p->tool]);
-  igPopTextWrapPos();
 
   igCheckbox("Snap to points", &p->snap_ends);
   igSameLine(0.f, -1.f);
@@ -1201,9 +1433,14 @@ static void window(plugin *p) {
   if (igButton("Delete", (ImVec2){0, 0})) delete_selection(p);
   igSameLine(0.f, -1.f);
   if (igButton("Flip", (ImVec2){0, 0})) flip_selection(p);
-  if (igIsItemHovered(0)) igSetTooltip("Reverse the selected lines: ground becomes ceiling and back.");
-  igEndDisabled();
+  if (igIsItemHovered(0)) igSetTooltip("Reverse the selected lines: ground becomes ceiling and back. (F)");
   igSameLine(0.f, -1.f);
+  if (igButton("Mirror", (ImVec2){0, 0})) mirror_selection(p);
+  if (igIsItemHovered(0)) igSetTooltip("Swap left and right. (M)");
+  igSameLine(0.f, -1.f);
+  if (igButton("Duplicate", (ImVec2){0, 0})) duplicate_selection(p);
+  if (igIsItemHovered(0)) igSetTooltip("Ctrl+D, or drag with Alt.");
+  igEndDisabled();
   if (sc) igTextDisabled("%d of %d lines selected", sc, p->n);
   else igTextDisabled("%d lines", p->n);
 
@@ -1234,7 +1471,7 @@ static void window(plugin *p) {
   if (igButton("Save BRTrack", (ImVec2){0, 0})) save_brtrack(p);
   if (igIsItemHovered(0)) igSetTooltip("Write the track as it is now to a .brtrack file. (Saving the project keeps it too.)");
   igSameLine(0.f, -1.f);
-  igTextDisabled("Ctrl+Z / Ctrl+Y: undo / redo");
+  upload_ui(p);
   if (p->status[0]) igTextDisabled("%s", p->status);
   igEnd();
 }
@@ -1294,5 +1531,6 @@ FT_API void plugin_shutdown(void *data) {
   free(p->sel);
   free(p->ends);
   free(p->pts);
+  free(p->clip);
   free(p);
 }

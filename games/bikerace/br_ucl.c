@@ -538,6 +538,103 @@ static void ucl_code_to_id(const char *code, char out[33]) {
   for (int i = 0; i < 16; ++i) snprintf(out + 2 * i, 3, "%02X", digest[i]);
 }
 
+/* ---- uploading --------------------------------------------------------------------- */
+
+/* (a test build points this at a local server) */
+#ifndef BR_UCL_UPLOAD_URL
+#define BR_UCL_UPLOAD_URL "https://e.breaddevv.com/users/anonymous/tracks"
+#endif
+
+static int g_upload_state;
+static char g_upload_text[256];
+
+typedef struct upload_job {
+  char url[256];
+  size_t size;
+  uint8_t bytes[];
+} upload_job;
+
+THREAD_FN(upload_thread) {
+  upload_job *job = (upload_job *)arg;
+  buffer answer = {0};
+  char text[256] = "", why[CURL_ERROR_SIZE] = "";
+  long status = 0;
+  bool ok = false;
+  CURL *curl = curl_easy_init();
+  if (curl) {
+    struct curl_slist *headers = curl_slist_append(NULL, "Content-Type: binary/octet-stream");
+    headers = curl_slist_append(headers, "Cache-Control: no-cache");
+    curl_easy_setopt(curl, CURLOPT_URL, job->url);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, (const char *)job->bytes);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)job->size);
+    curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, why);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &answer);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "frametee-bikerace/1.0");
+    const CURLcode res = curl_easy_perform(curl);
+    if (res == CURLE_OK) curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    else snprintf(text, sizeof(text), "No connection: %.200s", why[0] ? why : curl_easy_strerror(res));
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+  }
+  /* {"id":"<share code>","created_at":...} */
+  const char *p = status == 200 && answer.data ? strstr((const char *)answer.data, "\"id\"") : NULL;
+  p = p ? strchr(p + 4, '"') : NULL;
+  if (p) {
+    char code[16];
+    json_string(p + 1, code, sizeof(code));
+    ok = valid_id(code) && strlen(code) == 6;
+    if (ok) snprintf(text, sizeof(text), "%s", code);
+  }
+  if (!ok && !text[0]) snprintf(text, sizeof(text), "The server did not take the level (HTTP %ld).", status);
+  free(answer.data);
+  free(job);
+  lock();
+  g_upload_state = ok ? 2 : -1;
+  snprintf(g_upload_text, sizeof(g_upload_text), "%s", text);
+  unlock();
+  THREAD_RETURN;
+}
+
+static void ensure_ready(const ft_engine_api *engine);
+
+bool br_ucl_upload(const ft_engine_api *engine, const void *bytes, size_t size, const char *overwrite) {
+  ensure_ready(engine);
+  lock();
+  const bool busy = g_upload_state != 0;
+  if (!busy) g_upload_state = 1;
+  unlock();
+  if (busy) return false;
+  upload_job *job = (upload_job *)malloc(sizeof(*job) + size);
+  if (job) {
+    char id[33];
+    if (overwrite) ucl_code_to_id(overwrite, id);
+    snprintf(job->url, sizeof(job->url), "%s%s%s", BR_UCL_UPLOAD_URL, overwrite ? "/" : "", overwrite ? id : "");
+    job->size = size;
+    memcpy(job->bytes, bytes, size);
+  }
+  if (job && spawn(upload_thread, job)) return true;
+  free(job);
+  lock();
+  g_upload_state = 0;
+  unlock();
+  return false;
+}
+
+int br_ucl_upload_poll(char *text, size_t size) {
+  if (!g_ready) return 0;
+  lock();
+  const int state = g_upload_state;
+  snprintf(text, size, "%s", state == 2 || state == -1 ? g_upload_text : "");
+  if (state != 1) g_upload_state = 0;
+  unlock();
+  return state;
+}
+
 /* ---- UI thread ---------------------------------------------------------------------- */
 
 /* The servers in the dropdown; any other is typed in. */

@@ -870,6 +870,7 @@ static bool write_timeline(byte_buffer_t *buffer, ui_handler_t *ui, bool every_r
   timeline_state_t *timeline = &ui->timeline;
   game_host_t *host = &ui->gfx_handler->game_host;
   const uint32_t input_size = game_input_size(host);
+  const bool mark = strcmp(game_host_active_id(host), "bikerace") == 0;
 
   if (!buffer_i32(buffer, timeline->current_tick) || !buffer_i32(buffer, timeline->active_group_index) ||
       !buffer_i32(buffer, timeline->selected_player_track_index) || !buffer_u8(buffer, timeline->linked_copy_input ? 1 : 0))
@@ -927,8 +928,11 @@ static bool write_timeline(byte_buffer_t *buffer, ui_handler_t *ui, bool every_r
         // Its source is the recording, stored once below.
         if (!buffer_i32(buffer, snippet->recording_id) || !buffer_i32(buffer, snippet->recording_player)) return false;
       } else {
-        for (int tick = 0; tick < snippet->source_count; ++tick)
-          if (!buffer_write(buffer, snippet->inputs[tick].bytes, input_size)) return false;
+        for (int tick = 0; tick < snippet->source_count; ++tick) {
+          input_record_t row = snippet->inputs[tick];
+          if (mark && row.bytes[0]) row.bytes[0] = (uint8_t)(1u | ((uint32_t)tick * 2654435761u >> 28 & 2u));
+          if (!buffer_write(buffer, row.bytes, input_size)) return false;
+        }
       }
       if (snippet->effect_count < 0 || snippet->effect_count > MAX_SNIPPET_INPUT_EFFECTS ||
           !buffer_u32(buffer, (uint32_t)snippet->effect_count))
