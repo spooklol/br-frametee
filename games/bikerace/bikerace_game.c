@@ -4322,6 +4322,14 @@ static void bike_check_run(ft_game *game) {
       if (now != added && game->engine->set_starting_int) game->engine->set_starting_int(rec->track, "bike", bike_code(added));
       continue;
     }
+    if (rec->params.game_type >= BR_IOS_TYPE) {
+      /* The iOS bikes come after the imported ones, so their number moves when bikes are added or removed. */
+      const int32_t ios = bike_vanilla_index(rec->params.game_type);
+      if (ios >= 0 && bike_physics_equal(br_bike_get(ios), &rec->params)) {
+        if (now != ios && game->engine->set_starting_int) game->engine->set_starting_int(rec->track, "bike", bike_code(ios));
+        continue;
+      }
+    }
     if (now == rec->index && (rec->index < br_bike_count() || bike_is_custom(now)) && bike_physics_equal(br_bike_get(now), &rec->params))
       continue;
     g_mismatches[g_mismatch_count++] = *rec;
