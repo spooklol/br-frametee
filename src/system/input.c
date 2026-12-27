@@ -9,6 +9,8 @@
 #define KEY_COUNT (GLFW_KEY_LAST + 1)
 #define BUTTON_COUNT (GLFW_MOUSE_BUTTON_LAST + 1)
 #define WHEEL_QUEUE_SIZE 8
+// ImGuiKey_GamepadStart to ImGuiKey_GamepadR3: every controller button, the triggers included.
+#define PAD_BUTTON_COUNT (ImGuiKey_GamepadR3 - ImGuiKey_GamepadStart + 1)
 
 typedef struct {
   GLFWwindow *window;
@@ -54,7 +56,15 @@ typedef struct {
   // Scroll short of a whole notch, from touchpads and high resolution wheels.
   double wheel_partial;
   int frame_wheel;
+
+  // The buttons of every controller together, by ImGuiKey from ImGuiKey_GamepadStart.
+  unsigned char pads[PAD_BUTTON_COUNT];
+  unsigned char pads_prev[PAD_BUTTON_COUNT];
+  unsigned char pads_repeat[PAD_BUTTON_COUNT];
+  double pad_next_repeat[PAD_BUTTON_COUNT];
   float stick_x;
+  bool pad_connected;
+  bool pad_playstation; // the one used last, for the names on its buttons
 
   int imgui_to_glfw[ImGuiKey_NamedKey_END];
 
@@ -402,6 +412,65 @@ void input_accumulate_key_repeat(int glfw_key) {
   g_input.pending_repeat[glfw_key] = 1;
 }
 
+// Whether a held button repeats this frame, at the OS keyboard's delay and rate.
+static bool button_repeats(bool down, bool was_down, bool restart, double now, const input_repeat_settings_t *settings, double *next) {
+  if (!down) {
+    *next = 0.0;
+  } else if (!was_down || restart) {
+    *next = now + settings->delay;
+  } else if (settings->enabled && settings->interval > 0.0 && now >= *next) {
+    // Preserve the system cadence, dropping missed repeats after a long
+    // frame instead of delivering a burst on subsequent frames.
+    *next += (floor((now - *next) / settings->interval) + 1.0) * settings->interval;
+    return true;
+  }
+  return false;
+}
+
+static void read_controllers(bool live, bool restart, double now, const input_repeat_settings_t *settings) {
+  static const ImGuiKey kButtons[GLFW_GAMEPAD_BUTTON_LAST + 1] = {
+      [GLFW_GAMEPAD_BUTTON_A] = ImGuiKey_GamepadFaceDown,
+      [GLFW_GAMEPAD_BUTTON_B] = ImGuiKey_GamepadFaceRight,
+      [GLFW_GAMEPAD_BUTTON_X] = ImGuiKey_GamepadFaceLeft,
+      [GLFW_GAMEPAD_BUTTON_Y] = ImGuiKey_GamepadFaceUp,
+      [GLFW_GAMEPAD_BUTTON_LEFT_BUMPER] = ImGuiKey_GamepadL1,
+      [GLFW_GAMEPAD_BUTTON_RIGHT_BUMPER] = ImGuiKey_GamepadR1,
+      [GLFW_GAMEPAD_BUTTON_BACK] = ImGuiKey_GamepadBack,
+      [GLFW_GAMEPAD_BUTTON_START] = ImGuiKey_GamepadStart,
+      [GLFW_GAMEPAD_BUTTON_LEFT_THUMB] = ImGuiKey_GamepadL3,
+      [GLFW_GAMEPAD_BUTTON_RIGHT_THUMB] = ImGuiKey_GamepadR3,
+      [GLFW_GAMEPAD_BUTTON_DPAD_UP] = ImGuiKey_GamepadDpadUp,
+      [GLFW_GAMEPAD_BUTTON_DPAD_RIGHT] = ImGuiKey_GamepadDpadRight,
+      [GLFW_GAMEPAD_BUTTON_DPAD_DOWN] = ImGuiKey_GamepadDpadDown,
+      [GLFW_GAMEPAD_BUTTON_DPAD_LEFT] = ImGuiKey_GamepadDpadLeft,
+  };
+  memcpy(g_input.pads_prev, g_input.pads, sizeof(g_input.pads));
+  memset(g_input.pads, 0, sizeof(g_input.pads));
+  g_input.stick_x = 0.f;
+  const bool had_one = g_input.pad_connected;
+  g_input.pad_connected = false;
+  for (int pad = GLFW_JOYSTICK_1; pad <= GLFW_JOYSTICK_LAST; ++pad) {
+    GLFWgamepadstate state;
+    if (!glfwGetGamepadState(pad, &state)) continue;
+    bool used = !had_one && !g_input.pad_connected;
+    g_input.pad_connected = true;
+    for (int button = 0; live && button <= GLFW_GAMEPAD_BUTTON_LAST; ++button)
+      if (state.buttons[button] == GLFW_PRESS && kButtons[button]) g_input.pads[kButtons[button] - ImGuiKey_GamepadStart] = 1, used = true;
+    // The triggers read -1 let go and 1 pressed all the way.
+    if (live && state.axes[GLFW_GAMEPAD_AXIS_LEFT_TRIGGER] > -0.5f) g_input.pads[ImGuiKey_GamepadL2 - ImGuiKey_GamepadStart] = 1, used = true;
+    if (live && state.axes[GLFW_GAMEPAD_AXIS_RIGHT_TRIGGER] > -0.5f) g_input.pads[ImGuiKey_GamepadR2 - ImGuiKey_GamepadStart] = 1, used = true;
+    // The left stick pushed furthest, past a dead zone (a stick at rest is never quite at 0).
+    const float dead = 0.12f, x = state.axes[GLFW_GAMEPAD_AXIS_LEFT_X], push = fminf(1.f, (fabsf(x) - dead) / (0.98f - dead));
+    if (live && push > fabsf(g_input.stick_x)) g_input.stick_x = copysignf(push, x), used = true;
+    if (used) {
+      const char *guid = glfwGetJoystickGUID(pad);
+      g_input.pad_playstation = guid && strstr(guid, "4c050000") != NULL; // (Sony's vendor id)
+    }
+  }
+  for (int i = 0; i < PAD_BUTTON_COUNT; ++i)
+    g_input.pads_repeat[i] = button_repeats(g_input.pads[i], g_input.pads_prev[i], restart, now, settings, &g_input.pad_next_repeat[i]);
+}
+
 void input_new_frame(void) {
   if (!g_input.initialized) return;
 
@@ -434,18 +503,8 @@ void input_new_frame(void) {
     const bool down = glfwGetMouseButton(g_input.window, button) == GLFW_PRESS || g_input.pending_button_press[button];
     g_input.pending_button_press[button] = 0;
     g_input.buttons[button] = down && live;
-    g_input.buttons_repeat[button] = 0;
-    if (!g_input.buttons[button]) {
-      g_input.button_next_repeat[button] = 0.0;
-    } else if (!g_input.buttons_prev[button] || settings_changed) {
-      g_input.button_next_repeat[button] = now + settings.delay;
-    } else if (settings.enabled && settings.interval > 0.0 && now >= g_input.button_next_repeat[button]) {
-      g_input.buttons_repeat[button] = 1;
-      // Preserve the system cadence, dropping missed repeats after a long
-      // frame instead of delivering a burst on subsequent frames.
-      const double missed = floor((now - g_input.button_next_repeat[button]) / settings.interval);
-      g_input.button_next_repeat[button] += (missed + 1.0) * settings.interval;
-    }
+    g_input.buttons_repeat[button] = button_repeats(g_input.buttons[button], g_input.buttons_prev[button], settings_changed, now, &settings,
+                                                    &g_input.button_next_repeat[button]);
   }
 
   // Drain what the callbacks collected since the previous frame; nothing is lost regardless of how
@@ -468,18 +527,44 @@ void input_new_frame(void) {
   }
 
   window_state_get_cursor_pos(g_input.window, &g_input.cursor_x, &g_input.cursor_y);
-
-  // The controller whose left stick is pushed furthest, past a dead zone (a stick at rest is never quite at 0).
-  g_input.stick_x = 0.f;
-  for (int pad = GLFW_JOYSTICK_1; live && pad <= GLFW_JOYSTICK_LAST; ++pad) {
-    GLFWgamepadstate state;
-    if (!glfwGetGamepadState(pad, &state)) continue;
-    const float dead = 0.12f, x = state.axes[GLFW_GAMEPAD_AXIS_LEFT_X], push = fminf(1.f, (fabsf(x) - dead) / (0.98f - dead));
-    if (push > fabsf(g_input.stick_x)) g_input.stick_x = copysignf(push, x);
-  }
+  read_controllers(live, settings_changed, now, &settings);
 }
 
 float input_stick_x(void) { return g_input.stick_x; }
+
+bool input_pad_connected(void) { return g_input.pad_connected; }
+
+bool input_is_pad_key(ImGuiKey key) { return key >= ImGuiKey_GamepadStart && key <= ImGuiKey_GamepadR3; }
+
+bool input_pad_down(ImGuiKey key) { return input_is_pad_key(key) && g_input.pads[key - ImGuiKey_GamepadStart] != 0; }
+
+bool input_pad_pressed(ImGuiKey key, bool repeat) {
+  if (!input_pad_down(key)) return false;
+  const int i = key - ImGuiKey_GamepadStart;
+  return !g_input.pads_prev[i] || (repeat && g_input.pads_repeat[i]);
+}
+
+const char *input_pad_key_name(ImGuiKey key) {
+  static const char *const kNames[PAD_BUTTON_COUNT][2] = {
+      [ImGuiKey_GamepadStart - ImGuiKey_GamepadStart] = {"Menu", "Options"},
+      [ImGuiKey_GamepadBack - ImGuiKey_GamepadStart] = {"View", "Create"},
+      [ImGuiKey_GamepadFaceLeft - ImGuiKey_GamepadStart] = {"X", "Square"},
+      [ImGuiKey_GamepadFaceRight - ImGuiKey_GamepadStart] = {"B", "Circle"},
+      [ImGuiKey_GamepadFaceUp - ImGuiKey_GamepadStart] = {"Y", "Triangle"},
+      [ImGuiKey_GamepadFaceDown - ImGuiKey_GamepadStart] = {"A", "X"},
+      [ImGuiKey_GamepadDpadLeft - ImGuiKey_GamepadStart] = {"D-pad left", "D-pad left"},
+      [ImGuiKey_GamepadDpadRight - ImGuiKey_GamepadStart] = {"D-pad right", "D-pad right"},
+      [ImGuiKey_GamepadDpadUp - ImGuiKey_GamepadStart] = {"D-pad up", "D-pad up"},
+      [ImGuiKey_GamepadDpadDown - ImGuiKey_GamepadStart] = {"D-pad down", "D-pad down"},
+      [ImGuiKey_GamepadL1 - ImGuiKey_GamepadStart] = {"LB", "L1"},
+      [ImGuiKey_GamepadR1 - ImGuiKey_GamepadStart] = {"RB", "R1"},
+      [ImGuiKey_GamepadL2 - ImGuiKey_GamepadStart] = {"LT", "L2"},
+      [ImGuiKey_GamepadR2 - ImGuiKey_GamepadStart] = {"RT", "R2"},
+      [ImGuiKey_GamepadL3 - ImGuiKey_GamepadStart] = {"Left stick click", "L3"},
+      [ImGuiKey_GamepadR3 - ImGuiKey_GamepadStart] = {"Right stick click", "R3"},
+  };
+  return input_is_pad_key(key) ? kNames[key - ImGuiKey_GamepadStart][g_input.pad_playstation ? 1 : 0] : "";
+}
 
 bool input_key_down(int glfw_key) {
   if (glfw_key < 0 || glfw_key > GLFW_KEY_LAST) return false;
@@ -557,6 +642,8 @@ ImGuiKey input_capture_pressed_key(void) {
   if (input_mouse_pressed(GLFW_MOUSE_BUTTON_MIDDLE, false)) return ImGuiKey_MouseMiddle;
   if (input_mouse_pressed(GLFW_MOUSE_BUTTON_4, false)) return ImGuiKey_MouseX1;
   if (input_mouse_pressed(GLFW_MOUSE_BUTTON_5, false)) return ImGuiKey_MouseX2;
+  for (ImGuiKey key = ImGuiKey_GamepadStart; key <= ImGuiKey_GamepadR3; ++key)
+    if (input_pad_pressed(key, false)) return key;
   if (g_input.frame_wheel) return g_input.frame_wheel > 0 ? INPUT_KEY_WHEEL_UP : INPUT_KEY_WHEEL_DOWN;
 
   return released_modifier;

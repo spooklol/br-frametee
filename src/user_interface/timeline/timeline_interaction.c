@@ -1222,7 +1222,7 @@ void interaction_save_state(timeline_state_t *ts) {
   const int mouse_field = engine_input_mouse_x_field();
   ui_handler_t *ui = ts->ui;
   if (mouse_field >= 0) {
-    if (ts->recording && ui->mouse_axis_enabled && ui->mouse_axis_synced) {
+    if (ts->recording && ui_mouse_turns_field(ui) && ui->mouse_axis_synced) {
       ts->savestate_mouse = ui->mouse_axis_value;
     } else {
       const input_record_t in = model_get_input_at_tick(ts, track, ts->savestate_tick > 0 ? ts->savestate_tick - 1 : 0);
@@ -1281,7 +1281,7 @@ void interaction_load_state(timeline_state_t *ts) {
   // follows it from the next frame. (written is the value the restarted take found, so that value
   // is not taken for a key that would start the mouse over.)
   const int mouse_field = engine_input_mouse_x_field();
-  if (mouse_field >= 0 && (ui->mouse_axis_enabled || ui->stick_axis)) {
+  if (ui_mouse_turns_field(ui)) {
     ui->mouse_axis_value = ts->savestate_mouse;
     ui->mouse_axis_synced = true;
     ui->mouse_axis_pending = 0.0;
@@ -1397,7 +1397,7 @@ void interaction_update_recording_input(ui_handler_t *ui) {
   // A game without a cursor (Bike Race, TrackMania) would otherwise lose its keys as soon as a panel
   // like the timeline takes focus mid-take. While recording, keep reading them unless the user is
   // typing into a text field.
-  const bool mouse_captured = engine_input_cursor_field() >= 0 || (engine_input_mouse_x_field() >= 0 && ui->mouse_axis_enabled);
+  const bool mouse_captured = engine_input_cursor_field() >= 0 || ui_mouse_turns_field(ui);
   const bool accept_game_controls = mouse_captured || ui->viewport_focused || !igGetIO_Nil()->WantTextInput;
 
   // Preserve one-shot edges while the rest of the input is rebuilt from the
@@ -1435,9 +1435,14 @@ void interaction_update_recording_input(ui_handler_t *ui) {
   const bool pressed_this_call = pressed_frame != frame;
   pressed_frame = frame;
 
+  const int mouse_field = engine_input_mouse_x_field();
+  const control_scheme_t scheme = keybinds_scheme(kb);
+  const bool absolute = mouse_field >= 0 && scheme != CONTROLS_NUDGE;
+
   for (uint32_t i = 0; i < control_count; ++i) {
     const ft_input_control *control = &schema->controls[i];
     if (control->field >= schema->field_count) continue;
+    if (absolute && (int)control->field == mouse_field) continue; // (nudges, which are the other scheme's)
     const action_t action = keybinds_game_action(i);
     const bool active = accept_game_controls &&
                         ((control->flags & FT_CONTROL_PRESSED) ? pressed_this_call && keybinds_is_action_pressed(kb, action, false)
@@ -1458,22 +1463,20 @@ void interaction_update_recording_input(ui_handler_t *ui) {
   // without the field's limits (mouse_axis_value), so a mouse moved past a limit has to come back
   // to it before the field moves again. A key that changes the field (a nudge) moves that position
   // to the field's new value.
-  const int mouse_field = engine_input_mouse_x_field();
   if (mouse_field >= 0 && (uint32_t)mouse_field < schema->field_count) {
-    const float stick = input_stick_x();
-    const float before = engine_input_get_float(host, &rebuilt, mouse_field);
-    if (stick != 0.f) ui->stick_axis = true;
-    else if (ui->mouse_axis_pending != 0.0 || (ui->mouse_axis_synced && before != ui->mouse_axis_written)) ui->stick_axis = false;
-    if (ui->stick_axis && !interaction_cursor_held_by_take(ts)) {
-      // Never relative to anything, so a savestate loads with the field where the stick is. The mouse
-      // goes on from there.
+    if (absolute && !interaction_cursor_held_by_take(ts)) {
+      // The stick or the held keys: the field is where they are now and 0 when they are let go. Never
+      // relative to anything, so a savestate needs nothing put back.
       const ft_input_field *field = &schema->fields[mouse_field];
-      const float value = roundf(-stick * field->max_float * 1000.f) / 1000.f;
-      if (value != before) engine_input_set_float(host, &rebuilt, mouse_field, value);
-      ui->mouse_axis_written = engine_input_get_float(host, &rebuilt, mouse_field);
-      ui->mouse_axis_value = ui->mouse_axis_written;
+      float push = 0.f;
+      if (scheme == CONTROLS_CONTROLLER) push = input_stick_x();
+      else if (accept_game_controls)
+        push = (keybinds_is_action_down(kb, ACTION_KEYS_TILT_RIGHT) ? 1.f : 0.f) - (keybinds_is_action_down(kb, ACTION_KEYS_TILT_LEFT) ? 1.f : 0.f);
+      const float value = 0.f - roundf(push * field->max_float * 1000.f) / 1000.f;
+      if (value != engine_input_get_float(host, &rebuilt, mouse_field)) engine_input_set_float(host, &rebuilt, mouse_field, value);
+      ui->mouse_axis_value = value;
       ui->mouse_axis_synced = true;
-    } else if (!ui->mouse_axis_enabled || interaction_cursor_held_by_take(ts)) {
+    } else if (!ui_mouse_turns_field(ui) || interaction_cursor_held_by_take(ts)) {
       ui->mouse_axis_synced = false; // (picked up again from the field afterwards)
     } else {
       const ft_input_field *field = &schema->fields[mouse_field];

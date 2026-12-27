@@ -1440,6 +1440,10 @@ void camera_init(camera_t *camera) {
   camera->mode = 0;
 }
 
+bool ui_mouse_turns_field(const ui_handler_t *ui) {
+  return engine_input_mouse_x_field() >= 0 && ui->mouse_axis_enabled && keybinds_scheme(&ui->keybinds) == CONTROLS_NUDGE;
+}
+
 void ui_init_config(ui_handler_t *ui) {
   ui->mouse_sens = 200.f;
   ui->mouse_max_distance = 400.f;

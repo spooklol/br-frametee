@@ -54,7 +54,7 @@ static bool combo_blocked_by_ui(const key_combo_t *combo) {
 
   // Mouse binds are left ungated: the viewport is itself an imgui window, so WantCaptureMouse is
   // true whenever the cursor is over it and gating on it would stop mouse-bound game controls.
-  if (input_glfw_button_from_imgui(combo->key) != -1) return false;
+  if (input_glfw_button_from_imgui(combo->key) != -1 || input_is_pad_key(combo->key)) return false;
 
   // Only typing blocks keyboard binds. Deliberately not WantCaptureKeyboard, which is also true
   // whenever any widget is merely active, e.g. while dragging a snippet or scrubbing the ruler.
@@ -86,6 +86,7 @@ bool is_key_combo_pressed(const key_combo_t *combo, bool repeat) {
 
   int button = input_glfw_button_from_imgui(combo->key);
   if (button != -1) return input_mouse_pressed(button, repeat);
+  if (input_is_pad_key(combo->key)) return input_pad_pressed(combo->key, repeat);
 
   return input_key_pressed(input_glfw_key_from_imgui(combo->key), repeat);
 }
@@ -111,6 +112,7 @@ static bool combo_key_down(const key_combo_t *combo) {
 
   int button = input_glfw_button_from_imgui(combo->key);
   if (button != -1) return input_mouse_down(button);
+  if (input_is_pad_key(combo->key)) return input_pad_down(combo->key);
 
   return input_key_down(input_glfw_key_from_imgui(combo->key));
 }
@@ -177,9 +179,50 @@ void keybinds_clear_action(keybind_manager_t *kb, action_t action) {
   }
 }
 
+control_scheme_t keybinds_scheme(const keybind_manager_t *kb) { return kb->has_schemes ? kb->scheme : CONTROLS_NUDGE; }
+
+// The action of the scheme in use that does the same as `action`, or `action` itself.
+static action_t scheme_action(const keybind_manager_t *kb, action_t action) {
+  static const struct {
+    control_scheme_t scheme;
+    action_t action, twin;
+  } twins[] = {
+      {CONTROLS_KEYBOARD, ACTION_PREV_FRAME, ACTION_KEYS_PREV_FRAME},
+      {CONTROLS_KEYBOARD, ACTION_NEXT_FRAME, ACTION_KEYS_NEXT_FRAME},
+      {CONTROLS_CONTROLLER, ACTION_PLAY_PAUSE, ACTION_PAD_PLAY_PAUSE},
+      {CONTROLS_CONTROLLER, ACTION_REWIND_HOLD, ACTION_PAD_REWIND_HOLD},
+      {CONTROLS_CONTROLLER, ACTION_PREV_FRAME, ACTION_PAD_PREV_FRAME},
+      {CONTROLS_CONTROLLER, ACTION_NEXT_FRAME, ACTION_PAD_NEXT_FRAME},
+      {CONTROLS_CONTROLLER, ACTION_SAVESTATE_SAVE, ACTION_PAD_SAVESTATE_SAVE},
+      {CONTROLS_CONTROLLER, ACTION_SAVESTATE_LOAD, ACTION_PAD_SAVESTATE_LOAD},
+      {CONTROLS_CONTROLLER, ACTION_INC_TPS, ACTION_PAD_INC_TPS},
+      {CONTROLS_CONTROLLER, ACTION_DEC_TPS, ACTION_PAD_DEC_TPS},
+  };
+  static const struct {
+    const char *suffix; // of the game control's identifier
+    action_t twin;
+  } game[] = {{"_throttle", ACTION_PAD_THROTTLE},
+              {"_brake", ACTION_PAD_BRAKE},
+              {"_ability_toggle", ACTION_PAD_ABILITY},
+              {"_ability2_toggle", ACTION_PAD_ABILITY2}};
+  const control_scheme_t scheme = keybinds_scheme(kb);
+  if (scheme == CONTROLS_NUDGE) return action;
+  for (size_t i = 0; i < sizeof(twins) / sizeof(twins[0]); ++i)
+    if (twins[i].scheme == scheme && twins[i].action == action) return twins[i].twin;
+  if (scheme != CONTROLS_CONTROLLER || action < ACTION_GAME_FIRST || (int)action >= ACTION_GAME_FIRST + kb->game_action_count) return action;
+  const char *id = kb->action_infos[action].identifier;
+  const size_t length = strlen(id);
+  for (size_t i = 0; i < sizeof(game) / sizeof(game[0]); ++i) {
+    const size_t n = strlen(game[i].suffix);
+    if (length > n && strcmp(id + length - n, game[i].suffix) == 0) return game[i].twin;
+  }
+  return action;
+}
+
 bool keybinds_is_action_pressed(keybind_manager_t *kb, action_t action, bool repeat) {
+  const action_t twin = scheme_action(kb, action);
   for (int i = 0; i < kb->bind_count; i++) {
-    if (kb->bindings[i].action_id == action) {
+    if (kb->bindings[i].action_id == action || kb->bindings[i].action_id == twin) {
       if (api_viewport_key_claimed((int)kb->bindings[i].combo.key)) continue; /* a plugin's, over the viewport */
       if (is_key_combo_pressed(&kb->bindings[i].combo, repeat)) return true;
     }
@@ -201,10 +244,11 @@ bool keybinds_is_action_down(keybind_manager_t *kb, action_t action) {
   // whatever modifiers join: holding D to walk while pressing Alt+1 to switch tracks must not stop
   // the walk. That takes asking every frame; a bind not asked for a frame has to go down afresh.
   const int frame = igGetFrameCount();
+  const action_t twin = scheme_action(kb, action);
   bool down = false;
   for (int i = 0; i < kb->bind_count; i++) {
     keybind_entry_t *bind = &kb->bindings[i];
-    if (bind->action_id != action) continue;
+    if (bind->action_id != action && bind->action_id != twin) continue;
     const bool was_down = bind->down_frame == frame || bind->down_frame == frame - 1;
     if (is_key_combo_down(&bind->combo) || (was_down && combo_key_down(&bind->combo))) {
       bind->down_frame = frame;
@@ -278,6 +322,7 @@ static void set_action_info(keybind_manager_t *kb, action_t action, const char *
 void keybinds_init(keybind_manager_t *manager) {
   memset(manager, 0, sizeof(keybind_manager_t));
   manager->action_count = ACTION_ENGINE_COUNT;
+  manager->scheme = CONTROLS_NUDGE;
 
   // Initialize Action Infos
   set_action_info(manager, ACTION_PLAY_PAUSE, "play_pause", "Play/Pause", "Playback");
@@ -341,6 +386,35 @@ void keybinds_init(keybind_manager_t *manager) {
   set_action_info(manager, ACTION_SWITCH_TRACK_9, "switch_track_9", "Switch to Track 9", "Tracks");
   set_action_info(manager, ACTION_CYCLE_TRACK_UP, "cycle_track_up", "Cycle Track Up", "Tracks");
   set_action_info(manager, ACTION_CYCLE_TRACK_DOWN, "cycle_track_down", "Cycle Track Down", "Tracks");
+
+  // Listed by render_scheme_section() instead of in a section of their own.
+  static const struct {
+    action_t action;
+    const char *id, *name;
+    ImGuiKey key;
+  } scheme_actions[] = {
+      {ACTION_KEYS_TILT_LEFT, "keys_tilt_left", "Tilt left", ImGuiKey_LeftArrow},
+      {ACTION_KEYS_TILT_RIGHT, "keys_tilt_right", "Tilt right", ImGuiKey_RightArrow},
+      {ACTION_KEYS_PREV_FRAME, "keys_prev_frame", "Previous Frame", ImGuiKey_Comma},
+      {ACTION_KEYS_NEXT_FRAME, "keys_next_frame", "Next Frame", ImGuiKey_Period},
+      {ACTION_PAD_THROTTLE, "pad_throttle", "Throttle", ImGuiKey_GamepadR2},
+      {ACTION_PAD_BRAKE, "pad_brake", "Brake", ImGuiKey_GamepadL2},
+      {ACTION_PAD_PLAY_PAUSE, "pad_play_pause", "Play/Pause", ImGuiKey_GamepadFaceDown},
+      {ACTION_PAD_REWIND_HOLD, "pad_rewind_hold", "Rewind (Hold)", ImGuiKey_GamepadFaceRight},
+      {ACTION_PAD_PREV_FRAME, "pad_prev_frame", "Previous Frame", ImGuiKey_GamepadL1},
+      {ACTION_PAD_NEXT_FRAME, "pad_next_frame", "Next Frame", ImGuiKey_GamepadR1},
+      {ACTION_PAD_SAVESTATE_SAVE, "pad_savestate_save", "Savestate", ImGuiKey_GamepadFaceLeft},
+      {ACTION_PAD_SAVESTATE_LOAD, "pad_savestate_load", "Load Savestate", ImGuiKey_GamepadFaceUp},
+      {ACTION_PAD_INC_TPS, "pad_inc_tps", "Increase TPS", ImGuiKey_GamepadDpadUp},
+      {ACTION_PAD_DEC_TPS, "pad_dec_tps", "Decrease TPS", ImGuiKey_GamepadDpadDown},
+      {ACTION_PAD_RECORD, "pad_record", "Start/Stop Recording", ImGuiKey_GamepadStart},
+      {ACTION_PAD_ABILITY, "pad_ability", "Ability toggle", ImGuiKey_GamepadDpadLeft},
+      {ACTION_PAD_ABILITY2, "pad_ability2", "Ability 2 toggle", ImGuiKey_GamepadDpadRight},
+  };
+  for (size_t i = 0; i < sizeof(scheme_actions) / sizeof(scheme_actions[0]); ++i) {
+    set_action_info(manager, scheme_actions[i].action, scheme_actions[i].id, scheme_actions[i].name, "");
+    keybinds_add(manager, scheme_actions[i].action, (key_combo_t){scheme_actions[i].key, false, false, false});
+  }
 
   // Default Bindings
   keybinds_add(manager, ACTION_PLAY_PAUSE, (key_combo_t){ImGuiKey_X, false, false, false});
@@ -456,6 +530,7 @@ void keybinds_bind_game(keybind_manager_t *manager, const game_host_t *host) {
     memset(&manager->action_infos[action], 0, sizeof(manager->action_infos[action]));
   }
   manager->game_action_count = 0;
+  manager->has_schemes = false;
   manager->linked_action_count = 0;
   manager->action_count = ACTION_ENGINE_COUNT;
   static const action_t linked_engine_actions[] = {ACTION_TOGGLE_LINKED_COPY, ACTION_ENABLE_LINKED_COPY,
@@ -472,6 +547,8 @@ void keybinds_bind_game(keybind_manager_t *manager, const game_host_t *host) {
 
   const ft_input_schema *schema = game_input_schema(host);
   if (!schema || !schema->controls) return;
+  for (uint32_t i = 0; i < schema->field_count; ++i)
+    if (schema->fields[i].flags & FT_INPUT_FLAG_RECORDING_MOUSE_X) manager->has_schemes = true;
   unsigned count = schema->control_count;
   if (count > (unsigned)(ACTION_COUNT - ACTION_GAME_FIRST)) count = ACTION_COUNT - ACTION_GAME_FIRST;
   for (unsigned i = 0; i < count; ++i) {
@@ -537,13 +614,18 @@ static bool combo_bound_to(const keybind_manager_t *kb, const key_combo_t *combo
 }
 
 // Previous/Next Frame, but not through a combo a savestate also has (by default both have the
-// mouse's side buttons): for a game with savestates the savestate wins.
+// mouse's side buttons): for a game with savestates the savestate wins. The same goes for the keys that
+// tilt while recording.
 static bool frame_step_pressed(ui_handler_t *ui, action_t action) {
   keybind_manager_t *kb = &ui->keybinds;
   const bool savestates = game_has_cap(&ui->gfx_handler->game_host, FT_CAP_SAVESTATES);
+  const bool tilt_keys = ui->timeline.recording && keybinds_scheme(kb) == CONTROLS_KEYBOARD;
+  const action_t twin = scheme_action(kb, action);
   for (int i = 0; i < kb->bind_count; ++i) {
     const keybind_entry_t *bind = &kb->bindings[i];
-    if (bind->action_id != action) continue;
+    if (bind->action_id != action && bind->action_id != twin) continue;
+    if (tilt_keys && (combo_bound_to(kb, &bind->combo, ACTION_KEYS_TILT_LEFT) || combo_bound_to(kb, &bind->combo, ACTION_KEYS_TILT_RIGHT)))
+      continue;
     if (savestates && (combo_bound_to(kb, &bind->combo, ACTION_SAVESTATE_SAVE) || combo_bound_to(kb, &bind->combo, ACTION_SAVESTATE_LOAD)))
       continue;
     if (is_key_combo_pressed(&bind->combo, true)) return true;
@@ -644,6 +726,11 @@ void keybinds_process_inputs(ui_handler_t *ui) {
     if (keybinds_is_action_pressed(kb, ACTION_SAVESTATE_LOAD, false)) interaction_load_state(ts);
   }
 
+  if (!camera_clock && keybinds_scheme(kb) == CONTROLS_CONTROLLER && keybinds_is_action_pressed(kb, ACTION_PAD_RECORD, false)) {
+    if (ts->recording) ts->is_playing = false;
+    interaction_toggle_recording(ts);
+  }
+
   if (ts->recording) return;
 
   // The snippet editor reuses these keys for its own tick selection.
@@ -712,7 +799,7 @@ static void render_keybind_entry(ui_handler_t *ui, keybind_manager_t *manager, a
     if (manager->is_waiting_for_input && manager->action_to_rebind == action_id && manager->rebind_index == global_idx) {
       button_label = "[ waiting ]";
     } else {
-      button_label = keybind_get_combo_string(&binding->combo);
+      button_label = input_is_pad_key(binding->combo.key) ? input_pad_key_name(binding->combo.key) : keybind_get_combo_string(&binding->combo);
     }
 
     if (igButton(button_label, (ImVec2){120.0f * dpi_scale, 0})) {
@@ -760,6 +847,100 @@ static void render_keybind_entry(ui_handler_t *ui, keybind_manager_t *manager, a
 static bool opens_section(int action) {
   return action != ACTION_TOGGLE_LINKED_COPY && action != ACTION_ENABLE_LINKED_COPY && action != ACTION_DISABLE_LINKED_COPY &&
          action != ACTION_RELEASE_LINKED_KEYS;
+}
+
+static bool begin_keybinds_table(void) {
+  if (!igBeginTable("KeybindsTable", 2, ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_RowBg, (ImVec2){0, 0}, 0)) return false;
+  igTableSetupColumn("Action", ImGuiTableColumnFlags_WidthStretch, 0.0f, 0);
+  igTableSetupColumn("Bindings", ImGuiTableColumnFlags_WidthStretch, 0.0f, 0);
+  return true;
+}
+
+static void keybind_row(ui_handler_t *ui, action_t action) {
+  igTableNextRow(0, 0);
+  igTableSetColumnIndex(0);
+  igAlignTextToFramePadding();
+  igTextUnformatted(ui->keybinds.action_infos[action].name, NULL);
+  igTableSetColumnIndex(1);
+  render_keybind_entry(ui, &ui->keybinds, action);
+}
+
+// The game's own controls, first in the window: arrows pick the scheme and only its controls are listed.
+// Returns the category it stands in for, or NULL for a game without schemes.
+static const char *render_scheme_section(ui_handler_t *ui) {
+  keybind_manager_t *manager = &ui->keybinds;
+  const ft_input_schema *schema = game_input_schema(&ui->gfx_handler->game_host);
+  const int mouse_field = engine_input_mouse_x_field();
+  if (!manager->has_schemes || !schema || mouse_field < 0 || manager->game_action_count == 0) return NULL;
+  const char *category = manager->action_infos[ACTION_GAME_FIRST].category;
+  if (!igCollapsingHeader_TreeNodeFlags(category, ImGuiTreeNodeFlags_DefaultOpen)) return category;
+
+  static const char *const names[CONTROLS_COUNT] = {"Keyboard", "Nudge", "Controller"};
+  static const char *const tips[CONTROLS_COUNT] = {
+      "Hold a key to tilt all the way; let go and the tilt is 0.",
+      "Each press adds to the tilt and it stays there. The mouse can tilt too.",
+      "The left stick tilts. The keyboard still works for everything else.",
+  };
+  const float scale = gfx_get_ui_scale(), width = 120.f * scale;
+  int step = 0;
+  if (igArrowButton("##scheme_prev", ImGuiDir_Left)) step = -1;
+  igSameLine(0.f, 0.f);
+  const char *name = names[manager->scheme];
+  const float start = igGetCursorPosX();
+  igSetCursorPosX(start + (width - igCalcTextSize(name, NULL, false, -1.f).x) * 0.5f);
+  igAlignTextToFramePadding();
+  igTextUnformatted(name, NULL);
+  if (igIsItemHovered(0)) igSetTooltip("%s", tips[manager->scheme]);
+  igSameLine(0.f, 0.f);
+  igSetCursorPosX(start + width);
+  if (igArrowButton("##scheme_next", ImGuiDir_Right)) step = 1;
+  if (manager->scheme == CONTROLS_CONTROLLER && !input_pad_connected()) {
+    igSameLine(0.f, 12.f * scale);
+    igTextDisabled("No controller found");
+  }
+  if (step) {
+    manager->scheme = (control_scheme_t)((manager->scheme + step + CONTROLS_COUNT) % CONTROLS_COUNT);
+    ui->mouse_axis_synced = false;
+    config_save(ui);
+  }
+  const control_scheme_t scheme = manager->scheme;
+
+  if (scheme == CONTROLS_NUDGE) {
+    if (igCheckbox("Tilt with the mouse while recording", &ui->mouse_axis_enabled)) config_save(ui);
+    if (igIsItemHovered(0))
+      igSetTooltip("Moving the mouse left tilts one way and right the other, from what it is when recording\n"
+                   "starts. The mouse is captured while recording (Esc stops recording).");
+    igBeginDisabled(!ui->mouse_axis_enabled);
+    igSetNextItemWidth(width);
+    if (igDragFloat("Mouse sensitivity", &ui->mouse_axis_sens, 0.05f, 0.1f, 200.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) config_save(ui);
+    if (igIsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) igSetTooltip("Degrees of tilt per 100 pixels of mouse movement.");
+    igEndDisabled();
+  }
+
+  if (!begin_keybinds_table()) return category;
+  if (scheme == CONTROLS_CONTROLLER) {
+    igTableNextRow(0, 0);
+    igTableSetColumnIndex(0);
+    igAlignTextToFramePadding();
+    igTextUnformatted("Tilt", NULL);
+    igTableSetColumnIndex(1);
+    igAlignTextToFramePadding();
+    igTextUnformatted("Left stick", NULL);
+    for (int action = ACTION_PAD_THROTTLE; action <= ACTION_PAD_ABILITY2; ++action) keybind_row(ui, (action_t)action);
+  } else {
+    bool tilt_listed = false;
+    for (int i = 0; i < manager->game_action_count; ++i) {
+      if (scheme == CONTROLS_NUDGE || schema->controls[i].field != (uint32_t)mouse_field) {
+        keybind_row(ui, keybinds_game_action((unsigned)i));
+      } else if (!tilt_listed) {
+        // (the held keys, in place of the game's nudges)
+        tilt_listed = true;
+        for (int action = ACTION_KEYS_TILT_LEFT; action <= ACTION_KEYS_NEXT_FRAME; ++action) keybind_row(ui, (action_t)action);
+      }
+    }
+  }
+  igEndTable();
+  return category;
 }
 
 void keybinds_render_settings_window(ui_handler_t *ui) {
@@ -832,29 +1013,12 @@ void keybinds_render_settings_window(ui_handler_t *ui) {
     if (igDragFloat("Max Distance", &ui->mouse_max_distance, 1.0f, 0.0f, 2000.0f, "%.1f", 0)) config_save(ui);
   }
 
-  const int mouse_field = engine_input_mouse_x_field();
-  const ft_input_schema *mouse_schema = game_input_schema(&ui->gfx_handler->game_host);
-  if (mouse_field >= 0 && mouse_schema && (uint32_t)mouse_field < mouse_schema->field_count) {
-    char header[96];
-    snprintf(header, sizeof(header), "Mouse %s", mouse_schema->fields[mouse_field].display_name);
-    if (igCollapsingHeader_TreeNodeFlags(header, ImGuiTreeNodeFlags_DefaultOpen)) {
-      if (igCheckbox("Turn with the mouse while recording", &ui->mouse_axis_enabled)) config_save(ui);
-      if (igIsItemHovered(0))
-        igSetTooltip("Moving the mouse left turns %s one way and right the other, from what it is when recording\n"
-                     "starts. The mouse is captured while recording (Esc stops recording).",
-                     mouse_schema->fields[mouse_field].display_name);
-      igBeginDisabled(!ui->mouse_axis_enabled);
-      if (igDragFloat("Per 100 pixels", &ui->mouse_axis_sens, 0.05f, 0.1f, 200.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
-        config_save(ui);
-      if (igIsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-        igSetTooltip("How much 100 pixels of mouse movement turn it (for Bike Race, degrees of tilt).");
-      igEndDisabled();
-    }
-  }
+  const char *scheme_category = render_scheme_section(ui);
 
   for (int cat_idx = 0; cat_idx < manager->action_count; ++cat_idx) {
     const char *current_category = manager->action_infos[cat_idx].category;
     if (!*current_category || !opens_section(cat_idx)) continue;
+    if (scheme_category && strcmp(current_category, scheme_category) == 0) continue;
     bool already_rendered = false;
     for (int previous = 0; previous < cat_idx; ++previous) {
       if (opens_section(previous) && strcmp(manager->action_infos[previous].category, current_category) == 0) already_rendered = true;
@@ -864,22 +1028,9 @@ void keybinds_render_settings_window(ui_handler_t *ui) {
     ImGuiTreeNodeFlags flags = (strcmp(current_category, "Tracks") == 0) ? 0 : ImGuiTreeNodeFlags_DefaultOpen;
 
     if (igCollapsingHeader_TreeNodeFlags(current_category, flags)) {
-      if (igBeginTable("KeybindsTable", 2, ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_RowBg, (ImVec2){0, 0}, 0)) {
-        igTableSetupColumn("Action", ImGuiTableColumnFlags_WidthStretch, 0.0f, 0);
-        igTableSetupColumn("Bindings", ImGuiTableColumnFlags_WidthStretch, 0.0f, 0);
-
-        for (int i = 0; i < manager->action_count; i++) {
-          if (strcmp(manager->action_infos[i].category, current_category) == 0) {
-            igTableNextRow(0, 0);
-            igTableSetColumnIndex(0);
-
-            igAlignTextToFramePadding();
-            igTextUnformatted(manager->action_infos[i].name, NULL);
-
-            igTableSetColumnIndex(1);
-            render_keybind_entry(ui, manager, (action_t)i);
-          }
-        }
+      if (begin_keybinds_table()) {
+        for (int i = 0; i < manager->action_count; i++)
+          if (strcmp(manager->action_infos[i].category, current_category) == 0) keybind_row(ui, (action_t)i);
         igEndTable();
       }
     }

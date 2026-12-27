@@ -84,9 +84,6 @@ struct ui_handler_t {
   double mouse_axis_value;
   float mouse_axis_written;
   bool mouse_axis_synced;
-  // A controller's stick has the field: it is where the stick is (0 with the stick at rest), until the
-  // mouse moves or a key changes it.
-  bool stick_axis;
   float lod_bias;
   float bg_color[3];
 
@@ -196,6 +193,8 @@ void ui_splash_open_with(ui_handler_t *ui, ui_pending_action_t action, const cha
 void ui_run_pending_project_switch(ui_handler_t *ui);
 
 void ui_init_config(ui_handler_t *ui);
+// Whether moving the mouse turns a game field while recording.
+bool ui_mouse_turns_field(const ui_handler_t *ui);
 void camera_init(camera_t *camera);
 void ui_init(ui_handler_t *ui, struct gfx_handler_t *gfx_handler);
 void ui_begin_frame(ui_handler_t *ui);

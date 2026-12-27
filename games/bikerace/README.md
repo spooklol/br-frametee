@@ -65,18 +65,24 @@ When a map opens, the view starts where the game starts a level, in any camera m
 The game turns tilt into `clamp(sin(angle), -0.5, 0.5)`, so anything beyond about ±30° saturates,
 and tilt is kept within ±30°. Since 8.33.0 it then rounds the value to the nearest 1/4096, and so does
 a project made with 8.33.0 or newer (see **Tilt precision**).
-Default keys: D = throttle, A = brake (both held while the key is down); K = tilt left by 30,
-L = tilt right by 30, `;` = tilt left by 5, `'` = tilt right by 5 (each press nudges the tilt, which
-then holds until the next press). None of them clash with the editor's own default shortcuts.
+Controls > **Bike Race** has three ways to ride; the arrows at the top pick one:
 
-While recording, the mouse tilts too: moving it left tilts left and moving it right tilts right, by
+- **Keyboard**: D = throttle, A = brake; holding the left or right arrow tilts 30° that way, and the tilt
+  is 0 when it is let go. The arrows do not step frames while recording; `,` and `.` do.
+- **Nudge** (the default): D and A; K = tilt left by 30, L = tilt right by 30, `;` = tilt left by 5,
+  `'` = tilt right by 5 (each press nudges the tilt, which then holds until the next press), and the mouse.
+- **Controller**: the left stick tilts and the triggers are throttle and brake, with buttons for
+  play/pause, rewind, frame steps, savestates, speed, recording and the abilities. The keyboard still
+  works for everything else. The tilt is where the stick is, also after loading a savestate.
+
+With **Nudge**, the mouse tilts too while recording: moving it left tilts left and moving it right tilts right, by
 how far it moves from where the tilt was when recording started (about 1.4° per 100 pixels by
 default, so full tilt takes about 2100 pixels; within ±30°). The mouse's position keeps counting past
 ±30°: after moving it to what would be 40°, the tilt stays at 30° until the mouse is back where 30°
 was, then follows it down. The keys above still nudge the tilt, and the mouse carries on from the
 nudged value. Loading a savestate puts the mouse back where it was on the bar when the savestate was
 made, and the tilt follows it. The mouse is captured while recording (Esc stops recording; the savestate keys
-work as usual). Controls > **Mouse Tilt** has the sensitivity and a switch to turn it off, which also
+work as usual). The sensitivity and a switch to turn it off are under **Nudge** too; off also
 gives the mouse back while recording. The tilt field is flagged `FT_INPUT_FLAG_RECORDING_MOUSE_X`,
 which does not change project compatibility.
 

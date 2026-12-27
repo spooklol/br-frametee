@@ -699,7 +699,7 @@ static bool api_set_starting_int(int32_t player, const char *prop_id, int64_t va
 static bool api_recording_mouse_axis(float *out_value) {
   if (!g_engine) return false;
   const ui_handler_t *ui = &g_engine->user_interface;
-  if (!ui->timeline.recording || !ui->mouse_axis_enabled || engine_input_mouse_x_field() < 0 || !ui->mouse_axis_synced)
+  if (!ui->timeline.recording || engine_input_mouse_x_field() < 0 || !ui->mouse_axis_synced)
     return false;
   if (out_value) *out_value = (float)ui->mouse_axis_value;
   return true;

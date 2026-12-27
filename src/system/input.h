@@ -73,6 +73,13 @@ int input_wheel_notch(void);
 
 // How far a controller's left stick is pushed, -1 left to 1 right; 0 inside its dead zone or without one.
 float input_stick_x(void);
+// Controller buttons, as ImGuiKey_GamepadStart..ImGuiKey_GamepadR3, from every controller together.
+bool input_pad_connected(void);
+bool input_is_pad_key(ImGuiKey key);
+bool input_pad_down(ImGuiKey key);
+bool input_pad_pressed(ImGuiKey key, bool repeat);
+// What the button is called on the controller used last (Xbox or PlayStation).
+const char *input_pad_key_name(ImGuiKey key);
 
 // Keybinds are stored as ImGuiKey so that saved configs and the rebinding UI keep working.
 // Returns -1 when the key has no GLFW equivalent.
@@ -85,7 +92,7 @@ int input_glfw_button_from_imgui(ImGuiKey key);
 #define INPUT_KEY_WHEEL_UP ((ImGuiKey)ImGuiKey_NamedKey_END)
 #define INPUT_KEY_WHEEL_DOWN ((ImGuiKey)(ImGuiKey_NamedKey_END + 1))
 
-// For the rebinding UI: the first key, mouse button or wheel notch pressed this frame, as the
+// For the rebinding UI: the first key, mouse or controller button or wheel notch pressed this frame, as the
 // ImGuiKey the binding is stored as. A modifier pressed with it is recorded separately in the
 // combo; a modifier on its own is returned when it is released.
 ImGuiKey input_capture_pressed_key(void);

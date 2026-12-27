@@ -81,12 +81,41 @@ typedef enum {
   ACTION_CAMERA_NEXT_KEY,
   ACTION_CAMERA_EASY_EASE,
 
+  // Only in one of the control schemes (control_scheme_t), and listed with it in Controls. All but the
+  // tilt keys and Record do what an action above or a game control does, see scheme_action().
+  ACTION_KEYS_TILT_LEFT,
+  ACTION_KEYS_TILT_RIGHT,
+  ACTION_KEYS_PREV_FRAME,
+  ACTION_KEYS_NEXT_FRAME,
+  ACTION_PAD_THROTTLE,
+  ACTION_PAD_BRAKE,
+  ACTION_PAD_PLAY_PAUSE,
+  ACTION_PAD_REWIND_HOLD,
+  ACTION_PAD_PREV_FRAME,
+  ACTION_PAD_NEXT_FRAME,
+  ACTION_PAD_SAVESTATE_SAVE,
+  ACTION_PAD_SAVESTATE_LOAD,
+  ACTION_PAD_INC_TPS,
+  ACTION_PAD_DEC_TPS,
+  ACTION_PAD_RECORD,
+  ACTION_PAD_ABILITY,
+  ACTION_PAD_ABILITY2,
+
   ACTION_ENGINE_COUNT,
   ACTION_GAME_FIRST = ACTION_ENGINE_COUNT,
   ACTION_LINKED_GAME_FIRST = ACTION_GAME_FIRST + 64,
   ACTION_LINKED_EXTRA_FIRST = ACTION_LINKED_GAME_FIRST + 64,
   ACTION_COUNT = ACTION_LINKED_EXTRA_FIRST + 64
 } action_t;
+
+// How a game with a field the mouse can turn (FT_INPUT_FLAG_RECORDING_MOUSE_X, Bike Race's tilt) is played
+// while recording.
+typedef enum {
+  CONTROLS_KEYBOARD,   // keys held turn the field all the way
+  CONTROLS_NUDGE,      // the game's own keys, and the mouse
+  CONTROLS_CONTROLLER, // the left stick, with the ACTION_PAD_* buttons
+  CONTROLS_COUNT
+} control_scheme_t;
 
 struct key_combo_t {
   ImGuiKey key;
@@ -115,6 +144,9 @@ struct keybind_manager_t {
   int game_action_count;
   int linked_action_count;
 
+  control_scheme_t scheme;
+  bool has_schemes; // the active game has them
+
   // Dynamic list of bindings
   keybind_entry_t *bindings;
   int bind_count;
@@ -137,6 +169,8 @@ bool keybinds_parse_combo(const char *text, key_combo_t *out);
 void keybinds_process_inputs(ui_handler_t *ui);
 void keybinds_render_settings_window(ui_handler_t *ui);
 const char *keybind_get_combo_string(const key_combo_t *combo);
+// The scheme in use; CONTROLS_NUDGE for a game without them.
+control_scheme_t keybinds_scheme(const keybind_manager_t *kb);
 
 bool is_key_combo_pressed(const key_combo_t *combo, bool repeat);
 bool is_key_combo_down(const key_combo_t *combo);

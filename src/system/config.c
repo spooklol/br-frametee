@@ -390,6 +390,8 @@ static void set_aside_unreadable(const char *config_path, char *out, size_t out_
   }
 }
 
+static const char *const kControlSchemes[CONTROLS_COUNT] = {"keyboard", "nudge", "controller"};
+
 void config_load(ui_handler_t *ui) {
   char config_path[1024];
   get_config_path(config_path, sizeof(config_path));
@@ -469,6 +471,9 @@ void config_load(ui_handler_t *ui) {
     if (axis_sens.type == TOML_FP64) ui->mouse_axis_sens = (float)axis_sens.u.fp64;
     else if (axis_sens.type == TOML_INT64) ui->mouse_axis_sens = (float)axis_sens.u.int64;
     if (!(ui->mouse_axis_sens > 0.f)) ui->mouse_axis_sens = 1.4285f;
+    toml_datum_t scheme = toml_get(mouse_settings, "control_scheme");
+    for (int i = 0; scheme.type == TOML_STRING && i < CONTROLS_COUNT; ++i)
+      if (strcmp(scheme.u.str.ptr, kControlSchemes[i]) == 0) ui->keybinds.scheme = (control_scheme_t)i;
   }
 
   toml_datum_t audio_settings = toml_get(res.toptab, "audio");
@@ -765,6 +770,7 @@ void config_save(ui_handler_t *ui) {
   fprintf(fp, "max_distance = %.2f\n", ui->mouse_max_distance);
   fprintf(fp, "axis_enabled = %s\n", ui->mouse_axis_enabled ? "true" : "false");
   fprintf(fp, "axis_sensitivity = %.2f\n", ui->mouse_axis_sens);
+  fprintf(fp, "control_scheme = \"%s\"\n", kControlSchemes[ui->keybinds.scheme]);
 
   fprintf(fp, "\n[timeline]\n");
   fprintf(fp, "follow_playhead = %s\n", ui->follow_playhead ? "true" : "false");

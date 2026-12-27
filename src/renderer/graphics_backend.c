@@ -139,8 +139,8 @@ static void flush_imgui_mouse_pos(void) {
 static void add_recording_aim(gfx_handler_t *handler, double diff_x, double diff_y) {
   // Horizontal motion for a field the mouse turns (Bike Race's tilt), applied once a frame by
   // interaction_update_recording_input.
-  if (handler->user_interface.timeline.recording && handler->user_interface.mouse_axis_enabled &&
-      engine_input_mouse_x_field() >= 0 && !interaction_cursor_held_by_take(&handler->user_interface.timeline))
+  if (handler->user_interface.timeline.recording && ui_mouse_turns_field(&handler->user_interface) &&
+      !interaction_cursor_held_by_take(&handler->user_interface.timeline))
     handler->user_interface.mouse_axis_pending += diff_x;
   if (!handler->user_interface.timeline.recording || engine_input_cursor_field() < 0) return;
   // Over a take the aim is the take's: moving the mouse there would show for a frame and snap back.

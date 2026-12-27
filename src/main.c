@@ -995,7 +995,7 @@ int main(int argc, char **argv) {
     // answers no input, and the cursor stays free for the dialog.
     const bool dialog_up = file_dialog_active();
     input_set_blocked(dialog_up);
-    const bool mouse_turns_field = engine_input_mouse_x_field() >= 0 && handler.user_interface.mouse_axis_enabled;
+    const bool mouse_turns_field = ui_mouse_turns_field(&handler.user_interface);
     const bool capture_recording_cursor =
         handler.user_interface.timeline.recording && (engine_input_cursor_field() >= 0 || mouse_turns_field) && !dialog_up;
     input_set_mouse_captured(capture_recording_cursor);
