@@ -54,6 +54,8 @@
 #define MATCHES_PER_READ 30       /* as the game asks for them */
 #define MAX_MATCHES 6000
 #define ID_MAX 80
+#define MAX_LINKS 1000     /* in one link file */
+#define MAX_LINK_FILES 24
 
 /* ---- the recording -------------------------------------------------------------- */
 
@@ -1211,14 +1213,14 @@ static void drop_job(job **slot) {
 }
 
 /* Starts a job into *slot; `wanted` is the run to find or download. */
-static void start_job(const ft_engine_api *engine, job **slot, int kind, const br_replay_target *target, const run *wanted) {
+static void start_job(const ft_engine_api *engine, job **slot, int kind, const char *link, const br_replay_target *target, const run *wanted) {
   static bool ready;
   if (!ready) curl_global_init(CURL_GLOBAL_DEFAULT);
   ready = true;
   g_message[0] = 0;
   job *j = (job *)calloc(1, sizeof(*j));
   if (!j) return;
-  snprintf(j->link, sizeof(j->link), "%s", g_link);
+  snprintf(j->link, sizeof(j->link), "%s", link);
   j->kind = kind;
   if (wanted) j->run = *wanted;
   if (target) {
@@ -1265,10 +1267,16 @@ typedef struct found_run {
   int64_t bike_code;
 } found_run;
 
-static job *g_list_job;
+static job *g_list_job, *g_fetch_job;
 static found_run *g_found;
-static int g_found_count, g_clicked = -1;
+static int g_found_count, g_found_room;
+static found_run g_clicked; /* the run being downloaded, or downloaded last */
 static char g_maps_message[320];
+
+/* Links of the search under way, looked up one after another. */
+static char **g_links;
+static int g_link_count, g_link_next, g_link_failed;
+static bool g_many; /* the runs are of several players: each with its name */
 
 /* A replay waiting for its level to open. */
 static struct {
@@ -1285,12 +1293,35 @@ void br_replay_forget(void) {
   g_next.waiting = false;
 }
 
+/* The map, then the bike, then the time. */
+static int found_order(const void *pa, const void *pb) {
+  const found_run *a = (const found_run *)pa, *b = (const found_run *)pb;
+  const int order = run_order(&a->run, &b->run);
+  if (order) return order;
+  return (a->run.best[0].time > b->run.best[0].time) - (a->run.best[0].time < b->run.best[0].time);
+}
+
+static bool same_ride(const run *a, const run *b) {
+  return a->world == b->world && a->level == b->level && a->bike == b->bike && strcmp(a->best[0].match, b->best[0].match) == 0 &&
+         strcmp(a->best[0].ghost, b->best[0].ghost) == 0;
+}
+
+/* Adds a player's runs to the list. */
 static void list_found(job *j, br_replay_describe describe) {
-  free(g_found);
-  g_found_count = 0;
-  g_found = (found_run *)calloc((size_t)j->run_count, sizeof(*g_found));
-  for (int i = 0; g_found && i < j->run_count; ++i) {
+  const int before = g_found_count;
+  if (before + j->run_count > g_found_room) {
+    const int room = 2 * (before + j->run_count);
+    found_run *grown = (found_run *)realloc(g_found, (size_t)room * sizeof(*g_found));
+    if (!grown) return;
+    g_found = grown;
+    g_found_room = room;
+  }
+  for (int i = 0; i < j->run_count; ++i) {
+    bool there = false; /* two links of one player */
+    for (int k = 0; k < before && !there; ++k) there = same_ride(&g_found[k].run, &j->runs[i]);
+    if (there) continue;
     found_run *f = &g_found[g_found_count++];
+    memset(f, 0, sizeof(*f));
     f->run = j->runs[i];
     br_replay_target t = {.world = f->run.world, .level = f->run.level, .bike = f->run.bike};
     f->known = describe(&t, f->level_id, sizeof(f->level_id));
@@ -1298,6 +1329,203 @@ static void list_found(job *j, br_replay_describe describe) {
     snprintf(f->level_name, sizeof(f->level_name), "%s", t.level_name);
     snprintf(f->bike_name, sizeof(f->bike_name), "%s", t.bike_name);
   }
+  qsort(g_found, (size_t)g_found_count, sizeof(*g_found), found_order);
+}
+
+/* --- link files --- */
+
+/* Text files of links opened before: their names and links, kept in one file in the cache folder. */
+typedef struct link_file {
+  char name[128];
+  char **links;
+  int count;
+} link_file;
+
+static link_file g_files[MAX_LINK_FILES];
+static int g_file_count;
+static int g_file_run = -1; /* a file to search, picked outside the window (the file dialog's answer) */
+
+static void links_free(char ***links, int *count) {
+  for (int i = 0; i < *count; ++i) free((*links)[i]);
+  free(*links);
+  *links = NULL;
+  *count = 0;
+}
+
+static void links_add(char ***links, int *count, const char *link, size_t n) {
+  if (n == 0 || n >= sizeof(g_link) || *count >= MAX_LINKS) return;
+  for (int i = 0; i < *count; ++i)
+    if (strlen((*links)[i]) == n && memcmp((*links)[i], link, n) == 0) return;
+  char **grown = (char **)realloc(*links, (size_t)(*count + 1) * sizeof(char *));
+  if (!grown) return;
+  *links = grown;
+  char *copy = (char *)malloc(n + 1);
+  if (!copy) return;
+  memcpy(copy, link, n);
+  copy[n] = 0;
+  grown[(*count)++] = copy;
+}
+
+static bool starts_with(const char *s, const char *lower) {
+  for (; *lower; ++s, ++lower)
+    if (tolower((unsigned char)*s) != *lower) return false;
+  return true;
+}
+
+/* Where the next address in s starts, or its end. */
+static const char *address_start(const char *s) {
+  static const char *const kStarts[] = {"http://", "https://", "http%3a", "https%3a", "bikerace://", "www.bikerace.me/", "bikerace.me/", "me.breaddevv.com/"};
+  for (; *s; ++s)
+    for (size_t i = 0; i < sizeof(kStarts) / sizeof(kStarts[0]); ++i)
+      if (starts_with(s, kStarts[i])) return s;
+  return s;
+}
+
+/* Every multiplayer link in a text, whatever is around and between them. */
+static void links_in_text(const char *text, char ***links, int *count) {
+  static const char *const kBreaks = " \t\r\n\"'<>(){}[]|,;`";
+  for (const char *p = text; *(p += strspn(p, kBreaks));) {
+    const size_t n = strcspn(p, kBreaks);
+    char word[sizeof(g_link)];
+    if (n < sizeof(word)) {
+      memcpy(word, p, n);
+      word[n] = 0;
+      const char *at = address_start(word);
+      while (*at) {
+        const char *colon = at + strcspn(at, ":/?"), *host = strncmp(colon, "://", 3) == 0 ? colon + 3 : at;
+        const char *next = address_start(host + strcspn(host, "/?"));
+        /* (one address inside another's query is part of it) */
+        const char *query = strchr(at, '?');
+        if (query && query < next) next = word + n;
+        char link[sizeof(g_link)], id[ID_MAX + 1], name[64];
+        snprintf(link, sizeof(link), "%.*s", (int)(next - at), at);
+        const char *path = NULL;
+        bool ok = link_site(link, &path) && id_char(path[0]);
+        if (!ok) {
+          ok = link_player(link, id, name, sizeof(name));
+          char decoded[sizeof(g_link)];
+          snprintf(decoded, sizeof(decoded), "%s", link);
+          percent_decode(decoded);
+          if (!ok) ok = link_player(decoded, id, name, sizeof(name));
+          /* any site's address may have an id: only the game's invites have this */
+          ok = ok && strstr(decoded, "newgame") != NULL;
+        }
+        if (ok) links_add(links, count, link, strlen(link));
+        at = next;
+      }
+    }
+    p += n;
+  }
+}
+
+static void files_save(const ft_engine_api *engine) {
+  char path[1024];
+  engine->resolve_cache_path("replay_files.txt", path, sizeof(path));
+  FILE *f = fopen(path, "wb");
+  if (!f) return;
+  for (int i = 0; i < g_file_count; ++i) {
+    fprintf(f, "file %s\n", g_files[i].name);
+    for (int k = 0; k < g_files[i].count; ++k) fprintf(f, "%s\n", g_files[i].links[k]);
+  }
+  fclose(f);
+}
+
+static void files_load(const ft_engine_api *engine) {
+  static bool loaded;
+  if (loaded) return;
+  loaded = true;
+  char path[1024], line[sizeof(g_link) + 8];
+  engine->resolve_cache_path("replay_files.txt", path, sizeof(path));
+  FILE *f = fopen(path, "rb");
+  if (!f) return;
+  link_file *file = NULL;
+  while (fgets(line, sizeof(line), f)) {
+    line[strcspn(line, "\r\n")] = 0;
+    if (strncmp(line, "file ", 5) == 0) {
+      if (g_file_count == MAX_LINK_FILES) break;
+      file = &g_files[g_file_count++];
+      snprintf(file->name, sizeof(file->name), "%s", line + 5);
+    } else if (file) links_add(&file->links, &file->count, line, strlen(line));
+  }
+  fclose(f);
+}
+
+static void file_remove(const ft_engine_api *engine, int at) {
+  links_free(&g_files[at].links, &g_files[at].count);
+  memmove(&g_files[at], &g_files[at + 1], (size_t)(g_file_count - at - 1) * sizeof(g_files[0]));
+  memset(&g_files[--g_file_count], 0, sizeof(g_files[0]));
+  files_save(engine);
+}
+
+/* Reads a text file's links and puts it first in the list (in place of one of the same name). */
+static void file_opened(void *user, const char *path) {
+  const ft_engine_api *engine = (const ft_engine_api *)user;
+  if (!path || !path[0]) return;
+  void *data = NULL;
+  size_t size = 0;
+  if (!engine->read_file(path, &data, &size) || !data) {
+    snprintf(g_maps_message, sizeof(g_maps_message), "The file could not be read.");
+    return;
+  }
+  char *copy = (char *)malloc(size + 1);
+  size_t n = 0;
+  for (size_t i = 0; copy && i < size; ++i) /* (UTF-16 becomes plain text without its zeros) */
+    if (((const char *)data)[i]) copy[n++] = ((const char *)data)[i];
+  engine->free_file_data(data);
+  if (!copy) return;
+  copy[n] = 0;
+  link_file file = {0};
+  links_in_text(copy, &file.links, &file.count);
+  free(copy);
+  if (file.count == 0) {
+    snprintf(g_maps_message, sizeof(g_maps_message), "There are no multiplayer links in this file.");
+    return;
+  }
+  const char *slash = strrchr(path, '/'), *back = strrchr(path, '\\');
+  const char *name = back && (!slash || back > slash) ? back + 1 : slash ? slash + 1 : path;
+  snprintf(file.name, sizeof(file.name), "%s", name);
+  char *dot = strrchr(file.name, '.');
+  if (dot && dot != file.name) *dot = 0;
+  for (int i = 0; i < g_file_count; ++i)
+    if (strcmp(g_files[i].name, file.name) == 0) {
+      file_remove(engine, i);
+      break;
+    }
+  if (g_file_count == MAX_LINK_FILES) file_remove(engine, g_file_count - 1);
+  memmove(&g_files[1], &g_files[0], (size_t)g_file_count * sizeof(g_files[0]));
+  g_files[0] = file;
+  ++g_file_count;
+  files_save(engine);
+  g_file_run = 0;
+}
+
+/* Starts looking up links; what was listed before goes. */
+static void search_links(char *const *links, int count) {
+  drop_job(&g_list_job);
+  links_free(&g_links, &g_link_count);
+  for (int i = 0; i < count; ++i) links_add(&g_links, &g_link_count, links[i], strlen(links[i]));
+  g_link_next = g_link_failed = g_found_count = 0;
+  g_many = count > 1;
+  g_maps_message[0] = 0;
+  memset(&g_clicked, 0, sizeof(g_clicked));
+}
+
+/* The files opened before, a button each. */
+static void files_row(const ft_engine_api *engine) {
+  int removed = -1;
+  for (int i = 0; i < g_file_count; ++i) {
+    igPushID_Int(i);
+    if (i) igSameLine(0.f, 6.f);
+    if (i && igGetContentRegionAvail().x < igCalcTextSize(g_files[i].name, NULL, false, -1.f).x + 16.f) igNewLine();
+    if (igSmallButton(g_files[i].name)) g_file_run = i;
+    if (igIsItemHovered(0)) igSetTooltip("%d link%s. Right-click to remove.", g_files[i].count, g_files[i].count == 1 ? "" : "s");
+    if (igBeginPopupContextItem("file", ImGuiPopupFlags_MouseButtonRight)) {
+      if (igMenuItem_Bool("Remove", NULL, false, true)) removed = i;
+      igEndPopup();
+    }
+    igPopID();
+  }
+  if (removed >= 0) file_remove(engine, removed);
 }
 
 /* The highlight of a row in a table is the row only when the item spacing is its cell padding (see
@@ -1313,20 +1541,45 @@ static bool found_row(const found_run *f, bool selected) {
   if (!f->known && igIsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) igSetTooltip("Your imported APKs do not have this map or bike.");
   igTableNextColumn();
   igTextUnformatted(f->bike_name, NULL);
+  if (g_many) {
+    igTableNextColumn();
+    igTextUnformatted(f->run.best[0].player, NULL);
+  }
   igTableNextColumn();
   igText("%.3f", (double)f->run.best[0].time);
   if (!f->known) igEndDisabled();
   return clicked;
 }
 
+/* Text anywhere in the map, bike or player's name, in any case. */
+static bool found_matches(const found_run *f, const char *filter) {
+  char all[320];
+  snprintf(all, sizeof(all), "%s %s %s", f->level_name, f->bike_name, f->run.best[0].player);
+  for (const char *p = all; *p; ++p) {
+    size_t k = 0;
+    while (filter[k] && tolower((unsigned char)p[k]) == tolower((unsigned char)filter[k])) ++k;
+    if (!filter[k]) return true;
+  }
+  return !filter[0];
+}
+
 bool br_replay_maps(const ft_engine_api *engine, br_replay_describe describe, unsigned opens) {
+  files_load(engine);
   if (g_list_job && atomic_load(&g_list_job->state) == JOB_DONE) {
     job *j = g_list_job;
+    if (j->ok) list_found(j, describe);
+    else {
+      ++g_link_failed;
+      snprintf(g_maps_message, sizeof(g_maps_message), "%s", j->message[0] ? j->message : "The search failed.");
+    }
+    drop_job(&g_list_job);
+  }
+  if (g_fetch_job && atomic_load(&g_fetch_job->state) == JOB_DONE) {
+    job *j = g_fetch_job;
     if (!j->ok) snprintf(g_maps_message, sizeof(g_maps_message), "%s", j->message[0] ? j->message : "The search failed.");
-    else if (j->kind == JOB_LIST) list_found(j, describe);
-    else if (g_clicked >= 0 && g_clicked < g_found_count) {
+    else {
       /* the replay is here: open its level, and add it once that is there */
-      const found_run *f = &g_found[g_clicked];
+      const found_run *f = &g_clicked;
       br_replay_forget();
       g_next.waiting = true;
       g_next.opens = opens;
@@ -1341,7 +1594,7 @@ bool br_replay_maps(const ft_engine_api *engine, br_replay_describe describe, un
         snprintf(g_maps_message, sizeof(g_maps_message), "The map could not be opened.");
       }
     }
-    drop_job(&g_list_job);
+    drop_job(&g_fetch_job);
   }
 
   const bool back = igButton("< Maps", (ImVec2){0, 0});
@@ -1350,37 +1603,77 @@ bool br_replay_maps(const ft_engine_api *engine, br_replay_describe describe, un
   bool go = igInputTextWithHint("##link", "Multiplayer link", g_link, sizeof(g_link), ImGuiInputTextFlags_EnterReturnsTrue, NULL, NULL);
   igSameLine(0.f, 8.f);
   go |= igButton("Search", (ImVec2){0, 0});
-  if (go && !g_list_job && g_link[0]) {
-    g_maps_message[0] = 0;
-    g_found_count = 0;
-    g_clicked = -1;
-    start_job(engine, &g_list_job, JOB_LIST, NULL, NULL);
+  igSameLine(0.f, 8.f);
+  if (igButton("Open link file...", (ImVec2){0, 0}) && engine->open_file_dialog)
+    engine->open_file_dialog("Text file with multiplayer links", "txt", file_opened, (void *)engine);
+  if (igIsItemHovered(0)) igSetTooltip("A text file with any number of links: the runs of all their players in one list.");
+  files_row(engine);
+  if (go && g_link[0] && !g_fetch_job) {
+    char *const one = g_link;
+    search_links(&one, 1);
   }
-  if (g_list_job) show_progress(g_list_job);
-  else if (g_maps_message[0]) igTextWrapped("%s", g_maps_message);
+  if (g_file_run >= 0 && g_file_run < g_file_count && !g_fetch_job) search_links(g_files[g_file_run].links, g_files[g_file_run].count);
+  if (!g_fetch_job) g_file_run = -1;
+  if (!g_list_job && !g_fetch_job && g_link_next < g_link_count) {
+    start_job(engine, &g_list_job, JOB_LIST, g_links[g_link_next], NULL, NULL);
+    ++g_link_next;
+  }
+
+  const bool searching = g_list_job || g_link_next < g_link_count;
+  if (g_fetch_job) show_progress(g_fetch_job);
+  else if (searching && g_many) igText("Link %d of %d...", g_link_next, g_link_count);
+  else if (g_list_job) show_progress(g_list_job);
+  else if (g_many && g_link_failed) {
+    igText("%d runs. %d of %d links did not work.", g_found_count, g_link_failed, g_link_count);
+    if (igIsItemHovered(0)) igSetTooltip("%s", g_maps_message);
+  } else if (g_maps_message[0]) igTextWrapped("%s", g_maps_message);
   else if (g_found_count > 0) igText("%d runs. Click one to open it.", g_found_count);
 
+  static char filter[64];
+  if (g_many && g_found_count > 0) {
+    igSetNextItemWidth(260.f);
+    igInputTextWithHint("##filter", "Map, bike or player", filter, sizeof(filter), 0, NULL, NULL);
+  }
   const ImGuiTableFlags flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_ScrollY;
-  if (g_found_count > 0 && igBeginTable("runs", 3, flags, (ImVec2){0, 0}, 0)) {
+  if (g_found_count > 0 && igBeginTable(g_many ? "players' runs" : "runs", g_many ? 4 : 3, flags, (ImVec2){0, 0}, 0)) {
     igTableSetupScrollFreeze(0, 1);
     igTableSetupColumn("Map", ImGuiTableColumnFlags_WidthStretch, 0, 0);
     igTableSetupColumn("Bike", ImGuiTableColumnFlags_WidthStretch, 0, 0);
+    if (g_many) igTableSetupColumn("Player", ImGuiTableColumnFlags_WidthStretch, 0, 0);
     igTableSetupColumn("Time", ImGuiTableColumnFlags_WidthFixed, 0, 0);
     igTableHeadersRow();
-    for (int i = 0; i < g_found_count; ++i) {
-      const found_run *f = &g_found[i];
-      igPushID_Int(i);
-      if (found_row(f, i == g_clicked) && !g_list_job) {
-        const br_replay_target t = {.bike_code = f->bike_code, .level_name = f->level_name, .bike_name = f->bike_name};
-        g_clicked = i;
-        g_maps_message[0] = 0;
-        start_job(engine, &g_list_job, JOB_FETCH, &t, &f->run);
-      }
-      igPopID();
+    const found_run *clicked = NULL;
+    static int *shown, room; /* (kept from frame to frame) */
+    int count = 0;
+    if (room < g_found_count) {
+      int *grown = (int *)realloc(shown, (size_t)g_found_count * sizeof(int));
+      if (grown) shown = grown, room = g_found_count;
     }
+    for (int i = 0; i < g_found_count && i < room; ++i)
+      if (!g_many || found_matches(&g_found[i], filter)) shown[count++] = i;
+    ImGuiListClipper *clipper = ImGuiListClipper_ImGuiListClipper(); /* a file's links can have thousands of runs */
+    ImGuiListClipper_Begin(clipper, count, -1.f);
+    while (ImGuiListClipper_Step(clipper))
+      for (int row = clipper->DisplayStart; row < clipper->DisplayEnd; ++row) {
+        const found_run *f = &g_found[shown[row]];
+        igPushID_Int(shown[row]);
+        if (found_row(f, g_clicked.run.count && same_ride(&f->run, &g_clicked.run)) && !g_fetch_job) clicked = f;
+        igPopID();
+      }
+    ImGuiListClipper_destroy(clipper);
     igEndTable();
+    if (clicked) {
+      g_clicked = *clicked;
+      const br_replay_target t = {.bike_code = g_clicked.bike_code, .level_name = g_clicked.level_name, .bike_name = g_clicked.bike_name};
+      g_maps_message[0] = 0;
+      start_job(engine, &g_fetch_job, JOB_FETCH, "", &t, &g_clicked.run);
+    }
   }
-  if (back) drop_job(&g_list_job);
+  if (back) {
+    drop_job(&g_list_job);
+    drop_job(&g_fetch_job);
+    g_link_next = g_link_count;
+  }
   return !back;
 }
 
@@ -1439,7 +1732,7 @@ void br_replay_ui(const ft_engine_api *engine, const br_replay_target *target, u
   igEndDisabled();
   if (go && !searching && !problem && g_link[0]) {
     const run wanted = {.world = target->world, .level = target->level, .bike = target->bike};
-    start_job(engine, &g_job, JOB_FIND, target, &wanted);
+    start_job(engine, &g_job, JOB_FIND, g_link, target, &wanted);
   }
 
   igPushTextWrapPos(em * 32.f);
