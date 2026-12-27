@@ -342,7 +342,9 @@ the same bike can be picked in the game before playing the run back.
 
 The Rainbow and Moon bikes are imported with Bike Race Plus 10.2's numbers, not 8.33.0's (which gives both the
 regular bike's): Rainbow top speed 210, power 42, brake 20, lean 2, gravity -11.25; Moon gravity -0.66015625
-(0.165 of -4, as on iOS). So for these two bikes the module differs from the live Android game on purpose.
+(0.165 of -4, as on iOS). So for these two bikes the module differs from the live Android game on purpose; they are listed as
+the iODroid Rainbow and Moon bikes. The iOS game's own (8.3.1) are added after the imported ones, as 978 and 979:
+both are the regular bike, the Rainbow with its physics running 1.68 times as fast, the Moon with 0.165 of its gravity.
 
 ## Engine changes this module relies on
 

@@ -116,6 +116,7 @@ typedef struct br_bike_params {
   uint8_t ability;
   bool tuned; /* use `tune` instead of the game's constants */
   br_bike_tuning tune;
+  float time_scale; /* the physics' time runs this much faster than the clock's (the iOS Rainbow bike: 1.68); 0 is 1 */
 } br_bike_params;
 
 /* The radius the physics gives a bike's front or rear wheel (contact distance and ground spring rest). */

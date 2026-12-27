@@ -551,6 +551,7 @@ static bool parse_bike_line(const char *line, br_bike_params *b, br_bike_visual 
  *     number the game itself uses (Thunder Phantom 69, Black Thunder 92); unused types have none;
  *   - a modded bike (added from another APK: "id@mod") is BR_BIKE_MODDED_BASE + its place among the
  *     added bikes, counting from 1;
+ *   - an iOS bike (add_ios_bikes) is BR_IOS_TYPE + the game bike type;
  *   - with only the built-in table (no import yet), the code is the table number;
  *   - a custom bike (made in the editor, see br_custom_*) is BR_BIKE_CUSTOM_BASE + its slot: 2000 is the
  *     phase test bike, 2001-2003 the offline mod's Magnet, Monster and Plane bikes, 2004 the Phase Monster
@@ -558,6 +559,8 @@ static bool parse_bike_line(const char *line, br_bike_params *b, br_bike_visual 
  *     lower in projects from before some of these: such projects are moved up, see bike_check_run). */
 #define BR_BIKE_MODDED_BASE 1000
 #define BR_BIKE_CUSTOM_BASE 2000
+#define BR_IOS_TYPE 900 /* the iOS versions of vanilla bikes: this + the game type (978 Rainbow, 979 Moon) */
+#define BR_IOS_RAINBOW_ID "rainbow_ios"
 
 /* set when "Keep saved stats" turned the built-in table into a list of its own: its first g_builtin_n
  * bikes still go by their table number (they have no game type) */
@@ -657,6 +660,38 @@ static void level_opened(ft_game *game, ft_level *level) {
   g_project_tilt = false;
 }
 
+/* The iOS game's Rainbow and Moon bikes (8.3.1), which are not in the APK: Regular's stats there, with the
+ * Rainbow's physics running 1.68 times as fast and the Moon's gravity 0.165 of it. They take the art of the
+ * two bikes imported under those names, which have Bike Race Plus's numbers (the iODroid ones). */
+static int32_t add_ios_bikes(br_bike_params *bikes, br_bike_visual *visuals, char (*ids)[64], char (*names)[128], int32_t count) {
+  static const struct {
+    int32_t type;
+    const char *id, *name;
+    float time_scale, gravity;
+  } ios[] = {{78, BR_IOS_RAINBOW_ID, "Rainbow Bike", 1.68f, 1.f}, {79, "moon_ios", "Moon Bike", 0.f, 0.165f}};
+  int32_t regular = -1;
+  for (int32_t i = 0; i < count && regular < 0; ++i)
+    if (bikes[i].game_type == 0 && !strchr(ids[i], '@')) regular = i;
+  const int32_t imported = count;
+  for (size_t k = 0; k < sizeof(ios) / sizeof(ios[0]); ++k)
+    for (int32_t i = 0; i < imported && regular >= 0 && count < BR_MAX_BIKES; ++i) {
+      if (bikes[i].game_type != ios[k].type || strchr(ids[i], '@')) continue;
+      snprintf(names[i], sizeof(names[i]), "iODroid %s", ios[k].name);
+      snprintf(ids[count], sizeof(ids[count]), "%s", ios[k].id);
+      snprintf(names[count], sizeof(names[count]), "iOS %s", ios[k].name);
+      visuals[count] = visuals[i];
+      bikes[count] = bikes[regular];
+      bikes[count].game_type = BR_IOS_TYPE + ios[k].type;
+      bikes[count].time_scale = ios[k].time_scale;
+      bikes[count].gravity.y *= ios[k].gravity;
+      bikes[count].id = ids[count];
+      bikes[count].name = names[count];
+      ++count;
+      break;
+    }
+  return count;
+}
+
 /* Reads bikes.txt and puts its bikes in use; without one, the built-in table is used. */
 static void load_bikes(const ft_engine_api *engine) {
   br_bikes_set(NULL, 0);
@@ -695,6 +730,7 @@ static void load_bikes(const ft_engine_api *engine) {
     }
   }
   if (count > 0) {
+    count = add_ios_bikes(bikes, visuals, ids, names, count);
     br_bikes_set(bikes, count); /* copies the names */
     memcpy(g_visuals, visuals, sizeof(visuals[0]) * (size_t)count);
     g_visual_count = count;
@@ -3467,6 +3503,9 @@ static void bike_traits(const br_bike_params *b, char *traits, size_t size) {
   if (b->ability == BR_ABILITY_PHASE_MAGNET_PLANE)
     add_trait(traits, size, "phase magnet plane: plane frame and wings; W phases, S magnet (Ability 2)");
   if (b->tuned) add_trait(traits, size, "custom physics constants");
+  char pace[32];
+  snprintf(pace, sizeof(pace), "time x%.2f", b->time_scale);
+  if (b->time_scale > 0.f) add_trait(traits, size, pace);
 }
 
 /* ---- custom bikes: the Create bike editor ---------------------------------------------------------
@@ -3728,6 +3767,25 @@ static const struct {
     {85, "Stunt"},            {86, "Vintage"},  {87, "Dead Rider"}, {88, "Dragster"}, {89, "Mirage"},
 };
 
+/* The other version of a bike that has an iOS and an iODroid one (Rainbow and Moon), or -1. */
+static int32_t bike_other_version(int32_t index) {
+  if (index < 0 || index >= BR_CUSTOM_INDEX || bike_is_modded(index)) return -1;
+  const int32_t type = br_bike_get(index)->game_type;
+  if (type < 0) return -1;
+  return bike_vanilla_index(type >= BR_IOS_TYPE ? type - BR_IOS_TYPE : BR_IOS_TYPE + type);
+}
+
+/* Which version the picker's row shows, by game type: the one the track rides, or the one last swapped to. */
+static bool g_show_ios[BR_IOS_TYPE];
+
+static int32_t bike_shown_version(int32_t index, int32_t current) {
+  const int32_t ios = bike_other_version(index);
+  if (ios < 0) return index;
+  bool *show = &g_show_ios[br_bike_get(index)->game_type];
+  if (current == index || current == ios) *show = current == ios;
+  return *show ? ios : index;
+}
+
 /* One row of the picker: `index` is the bike (-1 for an unused game type `type`, shown greyed). Clicking
  * a bike makes it the track's starting bike; hovering shows its stats. */
 static void bike_picker_row(ft_game *game, int32_t player, int32_t current, const char *number, int32_t index, int32_t type) {
@@ -3751,7 +3809,7 @@ static void bike_picker_row(ft_game *game, int32_t player, int32_t current, cons
    * reached into the row above. With the spacing set to it, the highlight is the row. */
   const ImGuiStyle *style = igGetStyle();
   igPushStyleVar_Vec2(ImGuiStyleVar_ItemSpacing, (ImVec2){style->ItemSpacing.x, style->CellPadding.y * 2.f});
-  const bool clicked = igSelectable_Bool(label, index == current, ImGuiSelectableFlags_SpanAllColumns, (ImVec2){0.f, 0.f});
+  const bool clicked = igSelectable_Bool(label, index == current, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap, (ImVec2){0.f, 0.f});
   igPopStyleVar(1);
   if (clicked && index != current && game->engine->set_starting_int) game->engine->set_starting_int(player, "bike", bike_code(index));
   if (igIsItemHovered(0)) {
@@ -3764,6 +3822,16 @@ static void bike_picker_row(ft_game *game, int32_t player, int32_t current, cons
   }
   igTableNextColumn();
   igText("%s", b->name);
+  const int32_t other = bike_other_version(index);
+  if (other < 0) return;
+  igSameLine(0.f, 8.f);
+  igPushID_Int(type);
+  if (igSmallButton("Swap")) {
+    g_show_ios[type] = br_bike_get(other)->game_type >= BR_IOS_TYPE;
+    if (index == current && game->engine->set_starting_int) game->engine->set_starting_int(player, "bike", bike_code(other));
+  }
+  if (igIsItemHovered(0)) igSetTooltip("%s", br_bike_get(other)->name);
+  igPopID();
 }
 
 static void player_panel(ft_game *game, const ft_ui_frame *frame) {
@@ -3833,10 +3901,12 @@ static void player_panel(ft_game *game, const ft_ui_frame *frame) {
     } else {
       int32_t top = -1;
       for (int32_t i = 0; i < br_bike_count(); ++i)
-        if (!bike_is_modded(i) && br_bike_get(i)->game_type > top) top = br_bike_get(i)->game_type;
+        if (!bike_is_modded(i) && br_bike_get(i)->game_type < BR_IOS_TYPE && br_bike_get(i)->game_type > top)
+          top = br_bike_get(i)->game_type;
       for (int32_t type = 0; type <= top; ++type) {
+        const int32_t index = bike_shown_version(bike_vanilla_index(type), current);
         snprintf(number, sizeof(number), "%d", type);
-        bike_picker_row(game, player, current, number, bike_vanilla_index(type), type);
+        bike_picker_row(game, player, current, number, index, type);
       }
     }
     igEndTable();
@@ -3938,6 +4008,7 @@ static int32_t bike_add_saved(const struct track_bike_record *rec);
 /* The values that decide how a bike rides (not its art or name). */
 static bool bike_physics_equal(const br_bike_params *a, const br_bike_params *b) {
   if (a->ability != b->ability || a->tuned != b->tuned) return false;
+  if (a->time_scale != b->time_scale) return false;
   if (a->tuned && memcmp(&a->tune, &b->tune, sizeof(a->tune)) != 0) return false;
   return a->top_speed == b->top_speed && a->power == b->power && a->brake == b->brake && a->lean_gain == b->lean_gain &&
          a->front_x == b->front_x && a->rear_x == b->rear_x && a->gravity.x == b->gravity.x && a->gravity.y == b->gravity.y &&
@@ -4125,6 +4196,7 @@ static bool project_load(ft_game *game, const void *data, size_t size) {
     take_str(&r, rec.id, sizeof(rec.id));
     take_str(&r, rec.name, sizeof(rec.name));
     take_bike_stats(&r, &rec.params, version);
+    if (strncmp(rec.id, BR_IOS_RAINBOW_ID, strlen(BR_IOS_RAINBOW_ID)) == 0) rec.params.time_scale = 1.68f; /* (not in the stats) */
     if (r.ok && g_saved_bike_count < BR_MAX_TRACK_BIKES) g_saved_bikes[g_saved_bike_count++] = rec;
   }
   if (version >= 3) {
@@ -5162,7 +5234,7 @@ static void replay_ui(ft_game *game, const ft_ui_frame *frame) {
   const ft_level *level = game->current_level;
   br_replay_ui(game->engine, &(br_replay_target){.world = level->world,
                                                  .level = level->level + 1,
-                                                 .bike = bike_is_custom(bike) || bike_is_modded(bike) ? -1 : br_bike_get(bike)->game_type,
+                                                 .bike = bike_is_custom(bike) || bike_is_modded(bike) ? -1 : br_bike_get(bike)->game_type % BR_IOS_TYPE,
                                                  .bike_code = bike_code(bike),
                                                  .level_name = level->name,
                                                  .bike_name = br_bike_get(bike)->name},

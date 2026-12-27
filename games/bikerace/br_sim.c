@@ -1793,7 +1793,7 @@ QUICK_INLINE bool quick_step(br_bike *bike, const br_track *track, const br_inpu
 
   const double frame = 1.0 / 60.0, slices = frame / 0.003000000026077032 + 1.0;
   const int substeps = (int)((double)p->level_mult * slices);
-  const float dt = (float)(frame / (double)(int)slices);
+  const float dt = (float)(frame / (double)(int)slices) * (p->time_scale > 0.0f ? p->time_scale : 1.0f);
   if (substeps < 1) return false;
 
   const float tilt = input->tilt > 0.5f ? 0.5f : input->tilt < -0.5f ? -0.5f : input->tilt;
@@ -2106,7 +2106,7 @@ void br_frame(br_bike *bike, const br_track *track, const br_input *input) {
   const double frame = 1.0 / 60.0;
   const double slices = frame / 0.003000000026077032 + 1.0;
   const int substeps = (int)((double)p->level_mult * slices);
-  const float dt = (float)(frame / (double)(int)slices);
+  const float dt = (float)(frame / (double)(int)slices) * (p->time_scale > 0.0f ? p->time_scale : 1.0f);
 
   br_input in = *input;
   if (in.tilt > 0.5f) in.tilt = 0.5f;
