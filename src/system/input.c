@@ -54,6 +54,7 @@ typedef struct {
   // Scroll short of a whole notch, from touchpads and high resolution wheels.
   double wheel_partial;
   int frame_wheel;
+  float stick_x;
 
   int imgui_to_glfw[ImGuiKey_NamedKey_END];
 
@@ -467,7 +468,18 @@ void input_new_frame(void) {
   }
 
   window_state_get_cursor_pos(g_input.window, &g_input.cursor_x, &g_input.cursor_y);
+
+  // The controller whose left stick is pushed furthest, past a dead zone (a stick at rest is never quite at 0).
+  g_input.stick_x = 0.f;
+  for (int pad = GLFW_JOYSTICK_1; live && pad <= GLFW_JOYSTICK_LAST; ++pad) {
+    GLFWgamepadstate state;
+    if (!glfwGetGamepadState(pad, &state)) continue;
+    const float dead = 0.12f, x = state.axes[GLFW_GAMEPAD_AXIS_LEFT_X], push = fminf(1.f, (fabsf(x) - dead) / (0.98f - dead));
+    if (push > fabsf(g_input.stick_x)) g_input.stick_x = copysignf(push, x);
+  }
 }
+
+float input_stick_x(void) { return g_input.stick_x; }
 
 bool input_key_down(int glfw_key) {
   if (glfw_key < 0 || glfw_key > GLFW_KEY_LAST) return false;

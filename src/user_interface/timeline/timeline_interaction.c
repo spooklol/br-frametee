@@ -1281,7 +1281,7 @@ void interaction_load_state(timeline_state_t *ts) {
   // follows it from the next frame. (written is the value the restarted take found, so that value
   // is not taken for a key that would start the mouse over.)
   const int mouse_field = engine_input_mouse_x_field();
-  if (mouse_field >= 0 && ui->mouse_axis_enabled) {
+  if (mouse_field >= 0 && (ui->mouse_axis_enabled || ui->stick_axis)) {
     ui->mouse_axis_value = ts->savestate_mouse;
     ui->mouse_axis_synced = true;
     ui->mouse_axis_pending = 0.0;
@@ -1460,7 +1460,20 @@ void interaction_update_recording_input(ui_handler_t *ui) {
   // to the field's new value.
   const int mouse_field = engine_input_mouse_x_field();
   if (mouse_field >= 0 && (uint32_t)mouse_field < schema->field_count) {
-    if (!ui->mouse_axis_enabled || interaction_cursor_held_by_take(ts)) {
+    const float stick = input_stick_x();
+    const float before = engine_input_get_float(host, &rebuilt, mouse_field);
+    if (stick != 0.f) ui->stick_axis = true;
+    else if (ui->mouse_axis_pending != 0.0 || (ui->mouse_axis_synced && before != ui->mouse_axis_written)) ui->stick_axis = false;
+    if (ui->stick_axis && !interaction_cursor_held_by_take(ts)) {
+      // Never relative to anything, so a savestate loads with the field where the stick is. The mouse
+      // goes on from there.
+      const ft_input_field *field = &schema->fields[mouse_field];
+      const float value = roundf(-stick * field->max_float * 1000.f) / 1000.f;
+      if (value != before) engine_input_set_float(host, &rebuilt, mouse_field, value);
+      ui->mouse_axis_written = engine_input_get_float(host, &rebuilt, mouse_field);
+      ui->mouse_axis_value = ui->mouse_axis_written;
+      ui->mouse_axis_synced = true;
+    } else if (!ui->mouse_axis_enabled || interaction_cursor_held_by_take(ts)) {
       ui->mouse_axis_synced = false; // (picked up again from the field afterwards)
     } else {
       const ft_input_field *field = &schema->fields[mouse_field];

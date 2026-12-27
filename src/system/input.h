@@ -71,6 +71,9 @@ void input_cursor_pos(double *out_x, double *out_y);
 // rest of a quick spin follows on the next frames.
 int input_wheel_notch(void);
 
+// How far a controller's left stick is pushed, -1 left to 1 right; 0 inside its dead zone or without one.
+float input_stick_x(void);
+
 // Keybinds are stored as ImGuiKey so that saved configs and the rebinding UI keep working.
 // Returns -1 when the key has no GLFW equivalent.
 int input_glfw_key_from_imgui(ImGuiKey key);

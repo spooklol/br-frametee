@@ -84,6 +84,9 @@ struct ui_handler_t {
   double mouse_axis_value;
   float mouse_axis_written;
   bool mouse_axis_synced;
+  // A controller's stick has the field: it is where the stick is (0 with the stick at rest), until the
+  // mouse moves or a key changes it.
+  bool stick_axis;
   float lod_bias;
   float bg_color[3];
 
