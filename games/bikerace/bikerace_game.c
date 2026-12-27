@@ -2852,8 +2852,8 @@ static void draw_track(ft_game *game, const ft_engine_api *api, const ft_level *
   }
   /* the start point, a hitbox-view marker */
   if (render_hitboxes) draw_cross(api, L, 1.5f, t->start, 0.05f, (ft_color){0.0f, 1.0f, 1.0f, 1.0f});
-  /* Out of level: the rider point crashes past these lines (frame_end in br_sim.c). There is no limit
-   * upwards, so the sides run to the top of the view. */
+  /* Out of level: the rider point crashes past these lines (frame_end in br_sim.c), filled from there to
+   * the edges of the view. There is no limit upwards, so the sides run to the top of the view. */
   if (render_hitboxes) {
     const ft_vec2 left = to_view(L, (br_vec){t->min.x - 1.f, t->min.y - 0.5f});
     const ft_vec2 right = to_view(L, (br_vec){t->max.x + 1.f, t->min.y - 0.5f});
@@ -2864,6 +2864,13 @@ static void draw_track(ft_game *game, const ft_engine_api *api, const ft_level *
       api->draw_line(1.5f, left, (ft_vec2){left.x, top}, limit, W_MED);
       api->draw_line(1.5f, right, (ft_vec2){right.x, top}, limit, W_MED);
     }
+    const ft_color out = {kHead.r, kHead.g, kHead.b, 0.12f};
+    const float x_lo = camera.visible.x - 1.f, x_hi = camera.visible.x + camera.visible.w + 1.f;
+    const float bottom = camera.visible.y + camera.visible.h + 1.f;
+    const float in_lo = fmaxf(left.x, x_lo), in_hi = fminf(right.x, x_hi), floor_y = fmaxf(left.y, top);
+    if (left.x > x_lo) api->draw_rect(1.4f, (ft_vec2){x_lo, top}, (ft_vec2){fminf(left.x, x_hi) - x_lo, bottom - top}, out);
+    if (right.x < x_hi) api->draw_rect(1.4f, (ft_vec2){fmaxf(right.x, x_lo), top}, (ft_vec2){x_hi - fmaxf(right.x, x_lo), bottom - top}, out);
+    if (in_hi > in_lo && bottom > floor_y) api->draw_rect(1.4f, (ft_vec2){in_lo, floor_y}, (ft_vec2){in_hi - in_lo, bottom - floor_y}, out);
   }
 }
 
