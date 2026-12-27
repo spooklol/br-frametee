@@ -3907,7 +3907,7 @@ static void player_panel(ft_game *game, const ft_ui_frame *frame) {
           top = br_bike_get(i)->game_type;
       for (int32_t type = 0; type <= top; ++type) {
         const int32_t index = bike_shown_version(bike_vanilla_index(type), current);
-        snprintf(number, sizeof(number), "%d", type);
+        snprintf(number, sizeof(number), "%d", index >= 0 ? br_bike_get(index)->game_type : type);
         bike_picker_row(game, player, current, number, index, type);
       }
     }
