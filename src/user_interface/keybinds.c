@@ -181,22 +181,19 @@ void keybinds_clear_action(keybind_manager_t *kb, action_t action) {
 
 control_scheme_t keybinds_scheme(const keybind_manager_t *kb) { return kb->has_schemes ? kb->scheme : CONTROLS_NUDGE; }
 
-// The action of the scheme in use that does the same as `action`, or `action` itself.
+// The Controller scheme's action that does the same as `action` while it is in use, else `action` itself.
 static action_t scheme_action(const keybind_manager_t *kb, action_t action) {
   static const struct {
-    control_scheme_t scheme;
     action_t action, twin;
   } twins[] = {
-      {CONTROLS_KEYBOARD, ACTION_PREV_FRAME, ACTION_KEYS_PREV_FRAME},
-      {CONTROLS_KEYBOARD, ACTION_NEXT_FRAME, ACTION_KEYS_NEXT_FRAME},
-      {CONTROLS_CONTROLLER, ACTION_PLAY_PAUSE, ACTION_PAD_PLAY_PAUSE},
-      {CONTROLS_CONTROLLER, ACTION_REWIND_HOLD, ACTION_PAD_REWIND_HOLD},
-      {CONTROLS_CONTROLLER, ACTION_PREV_FRAME, ACTION_PAD_PREV_FRAME},
-      {CONTROLS_CONTROLLER, ACTION_NEXT_FRAME, ACTION_PAD_NEXT_FRAME},
-      {CONTROLS_CONTROLLER, ACTION_SAVESTATE_SAVE, ACTION_PAD_SAVESTATE_SAVE},
-      {CONTROLS_CONTROLLER, ACTION_SAVESTATE_LOAD, ACTION_PAD_SAVESTATE_LOAD},
-      {CONTROLS_CONTROLLER, ACTION_INC_TPS, ACTION_PAD_INC_TPS},
-      {CONTROLS_CONTROLLER, ACTION_DEC_TPS, ACTION_PAD_DEC_TPS},
+      {ACTION_PLAY_PAUSE, ACTION_PAD_PLAY_PAUSE},
+      {ACTION_REWIND_HOLD, ACTION_PAD_REWIND_HOLD},
+      {ACTION_PREV_FRAME, ACTION_PAD_PREV_FRAME},
+      {ACTION_NEXT_FRAME, ACTION_PAD_NEXT_FRAME},
+      {ACTION_SAVESTATE_SAVE, ACTION_PAD_SAVESTATE_SAVE},
+      {ACTION_SAVESTATE_LOAD, ACTION_PAD_SAVESTATE_LOAD},
+      {ACTION_INC_TPS, ACTION_PAD_INC_TPS},
+      {ACTION_DEC_TPS, ACTION_PAD_DEC_TPS},
   };
   static const struct {
     const char *suffix; // of the game control's identifier
@@ -205,11 +202,10 @@ static action_t scheme_action(const keybind_manager_t *kb, action_t action) {
               {"_brake", ACTION_PAD_BRAKE},
               {"_ability_toggle", ACTION_PAD_ABILITY},
               {"_ability2_toggle", ACTION_PAD_ABILITY2}};
-  const control_scheme_t scheme = keybinds_scheme(kb);
-  if (scheme == CONTROLS_NUDGE) return action;
+  if (keybinds_scheme(kb) != CONTROLS_CONTROLLER) return action;
   for (size_t i = 0; i < sizeof(twins) / sizeof(twins[0]); ++i)
-    if (twins[i].scheme == scheme && twins[i].action == action) return twins[i].twin;
-  if (scheme != CONTROLS_CONTROLLER || action < ACTION_GAME_FIRST || (int)action >= ACTION_GAME_FIRST + kb->game_action_count) return action;
+    if (twins[i].action == action) return twins[i].twin;
+  if (action < ACTION_GAME_FIRST || (int)action >= ACTION_GAME_FIRST + kb->game_action_count) return action;
   const char *id = kb->action_infos[action].identifier;
   const size_t length = strlen(id);
   for (size_t i = 0; i < sizeof(game) / sizeof(game[0]); ++i) {
@@ -393,10 +389,6 @@ void keybinds_init(keybind_manager_t *manager) {
     const char *id, *name;
     ImGuiKey key;
   } scheme_actions[] = {
-      {ACTION_KEYS_TILT_LEFT, "keys_tilt_left", "Tilt left", ImGuiKey_LeftArrow},
-      {ACTION_KEYS_TILT_RIGHT, "keys_tilt_right", "Tilt right", ImGuiKey_RightArrow},
-      {ACTION_KEYS_PREV_FRAME, "keys_prev_frame", "Previous Frame", ImGuiKey_Comma},
-      {ACTION_KEYS_NEXT_FRAME, "keys_next_frame", "Next Frame", ImGuiKey_Period},
       {ACTION_PAD_THROTTLE, "pad_throttle", "Throttle", ImGuiKey_GamepadR2},
       {ACTION_PAD_BRAKE, "pad_brake", "Brake", ImGuiKey_GamepadL2},
       {ACTION_PAD_PLAY_PAUSE, "pad_play_pause", "Play/Pause", ImGuiKey_GamepadFaceDown},
@@ -614,18 +606,14 @@ static bool combo_bound_to(const keybind_manager_t *kb, const key_combo_t *combo
 }
 
 // Previous/Next Frame, but not through a combo a savestate also has (by default both have the
-// mouse's side buttons): for a game with savestates the savestate wins. The same goes for the keys that
-// tilt while recording.
+// mouse's side buttons): for a game with savestates the savestate wins.
 static bool frame_step_pressed(ui_handler_t *ui, action_t action) {
   keybind_manager_t *kb = &ui->keybinds;
   const bool savestates = game_has_cap(&ui->gfx_handler->game_host, FT_CAP_SAVESTATES);
-  const bool tilt_keys = ui->timeline.recording && keybinds_scheme(kb) == CONTROLS_KEYBOARD;
   const action_t twin = scheme_action(kb, action);
   for (int i = 0; i < kb->bind_count; ++i) {
     const keybind_entry_t *bind = &kb->bindings[i];
     if (bind->action_id != action && bind->action_id != twin) continue;
-    if (tilt_keys && (combo_bound_to(kb, &bind->combo, ACTION_KEYS_TILT_LEFT) || combo_bound_to(kb, &bind->combo, ACTION_KEYS_TILT_RIGHT)))
-      continue;
     if (savestates && (combo_bound_to(kb, &bind->combo, ACTION_SAVESTATE_SAVE) || combo_bound_to(kb, &bind->combo, ACTION_SAVESTATE_LOAD)))
       continue;
     if (is_key_combo_pressed(&bind->combo, true)) return true;
@@ -877,7 +865,7 @@ static const char *render_scheme_section(ui_handler_t *ui) {
 
   static const char *const names[CONTROLS_COUNT] = {"Keyboard", "Nudge", "Controller"};
   static const char *const tips[CONTROLS_COUNT] = {
-      "Hold a key to tilt all the way; let go and the tilt is 0. The mouse can tilt too.",
+      "Hold a key to tilt; let go and the tilt is 0. The mouse can tilt too.",
       "Each press adds to the tilt and it stays there. The mouse can tilt too.",
       "The left stick tilts. The keyboard still works for everything else.",
   };
@@ -928,16 +916,7 @@ static const char *render_scheme_section(ui_handler_t *ui) {
     igTextUnformatted("Left stick", NULL);
     for (int action = ACTION_PAD_THROTTLE; action <= ACTION_PAD_ABILITY2; ++action) keybind_row(ui, (action_t)action);
   } else {
-    bool tilt_listed = false;
-    for (int i = 0; i < manager->game_action_count; ++i) {
-      if (scheme == CONTROLS_NUDGE || schema->controls[i].field != (uint32_t)mouse_field) {
-        keybind_row(ui, keybinds_game_action((unsigned)i));
-      } else if (!tilt_listed) {
-        // (the held keys, in place of the game's nudges)
-        tilt_listed = true;
-        for (int action = ACTION_KEYS_TILT_LEFT; action <= ACTION_KEYS_NEXT_FRAME; ++action) keybind_row(ui, (action_t)action);
-      }
-    }
+    for (int i = 0; i < manager->game_action_count; ++i) keybind_row(ui, keybinds_game_action((unsigned)i));
   }
   igEndTable();
   return category;

@@ -67,10 +67,10 @@ and tilt is kept within ±30°. Since 8.33.0 it then rounds the value to the nea
 a project made with 8.33.0 or newer (see **Tilt precision**).
 Controls > **Bike Race** has three ways to ride; the arrows at the top pick one:
 
-- **Keyboard** (the default): D = throttle, A = brake; holding the left or right arrow tilts 30° that way, and
-  the tilt is 0 when it is let go. The mouse tilts too, from 0 after an arrow. The arrows do not step frames while recording; `,` and `.` do.
-- **Nudge**: D and A; K = tilt left by 30, L = tilt right by 30, `;` = tilt left by 5,
-  `'` = tilt right by 5 (each press nudges the tilt, which then holds until the next press), and the mouse.
+- **Keyboard** (the default): D = throttle, A = brake; K = tilt left by 30, L = tilt right by 30, `;` = tilt
+  left by 5, `'` = tilt right by 5, each while it is held: the tilt is 0 when they are let go. The mouse tilts
+  too, from 0 after a key.
+- **Nudge**: the same keys, but each press nudges the tilt, which then holds until the next press; and the mouse.
 - **Controller**: the left stick tilts and the triggers are throttle and brake, with buttons for
   play/pause, rewind, frame steps, savestates, speed, recording and the abilities. The keyboard still
   works for everything else. The tilt is where the stick is, also after loading a savestate.

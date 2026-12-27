@@ -81,12 +81,8 @@ typedef enum {
   ACTION_CAMERA_NEXT_KEY,
   ACTION_CAMERA_EASY_EASE,
 
-  // Only in one of the control schemes (control_scheme_t), and listed with it in Controls. All but the
-  // tilt keys and Record do what an action above or a game control does, see scheme_action().
-  ACTION_KEYS_TILT_LEFT,
-  ACTION_KEYS_TILT_RIGHT,
-  ACTION_KEYS_PREV_FRAME,
-  ACTION_KEYS_NEXT_FRAME,
+  // Only in the Controller scheme (control_scheme_t), and listed with it in Controls. All but
+  // Record do what an action above or a game control does, see scheme_action().
   ACTION_PAD_THROTTLE,
   ACTION_PAD_BRAKE,
   ACTION_PAD_PLAY_PAUSE,
@@ -111,8 +107,8 @@ typedef enum {
 // How a game with a field the mouse can turn (FT_INPUT_FLAG_RECORDING_MOUSE_X, Bike Race's tilt) is played
 // while recording.
 typedef enum {
-  CONTROLS_KEYBOARD,   // keys held turn the field all the way, and the mouse
-  CONTROLS_NUDGE,      // the game's own keys, and the mouse
+  CONTROLS_KEYBOARD,   // the game's own keys turn the field while held, and the mouse
+  CONTROLS_NUDGE,      // they add to the field with each press, and the mouse
   CONTROLS_CONTROLLER, // the left stick, with the ACTION_PAD_* buttons
   CONTROLS_COUNT
 } control_scheme_t;

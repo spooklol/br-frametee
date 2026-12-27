@@ -1445,14 +1445,20 @@ void interaction_update_recording_input(ui_handler_t *ui) {
 
   const int mouse_field = engine_input_mouse_x_field();
   const control_scheme_t scheme = keybinds_scheme(kb);
-  const bool tilt_left = scheme == CONTROLS_KEYBOARD && accept_game_controls && keybinds_is_action_down(kb, ACTION_KEYS_TILT_LEFT);
-  const bool tilt_right = scheme == CONTROLS_KEYBOARD && accept_game_controls && keybinds_is_action_down(kb, ACTION_KEYS_TILT_RIGHT);
+  bool tilt_held = false; // the Keyboard scheme's keys for the field the mouse turns, and what they add up to
+  float tilt_keys = 0.f;
 
   for (uint32_t i = 0; i < control_count; ++i) {
     const ft_input_control *control = &schema->controls[i];
     if (control->field >= schema->field_count) continue;
-    if (scheme != CONTROLS_NUDGE && (int)control->field == mouse_field) continue; // (nudges, which are the other scheme's)
     const action_t action = keybinds_game_action(i);
+    if (scheme != CONTROLS_NUDGE && (int)control->field == mouse_field) {
+      if (scheme == CONTROLS_KEYBOARD && accept_game_controls && keybinds_is_action_down(kb, action)) {
+        tilt_held = true;
+        tilt_keys += (float)control->value;
+      }
+      continue;
+    }
     const bool active = accept_game_controls &&
                         ((control->flags & FT_CONTROL_PRESSED) ? pressed_this_call && keybinds_is_action_pressed(kb, action, false)
                                                                : keybinds_is_action_down(kb, action));
@@ -1473,13 +1479,13 @@ void interaction_update_recording_input(ui_handler_t *ui) {
   // to it before the field moves again. A key that changes the field (a nudge) moves that position
   // to the field's new value.
   if (mouse_field >= 0 && (uint32_t)mouse_field < schema->field_count) {
-    const bool absolute = scheme != CONTROLS_NUDGE && (tilt_left || tilt_right || !ui_mouse_turns_field(ui));
+    const bool absolute = scheme != CONTROLS_NUDGE && (tilt_held || !ui_mouse_turns_field(ui));
     if (absolute && !interaction_cursor_held_by_take(ts)) {
       // The stick or the held keys: the field is where they are now and 0 when they are let go. Never
       // relative to anything, so a savestate needs nothing put back. The mouse goes on from 0 after a key.
       const ft_input_field *field = &schema->fields[mouse_field];
-      const float push = scheme == CONTROLS_CONTROLLER ? input_stick_x() : (tilt_right ? 1.f : 0.f) - (tilt_left ? 1.f : 0.f);
-      const float value = 0.f - roundf(push * field->max_float * 1000.f) / 1000.f;
+      float value = scheme == CONTROLS_CONTROLLER ? 0.f - roundf(input_stick_x() * field->max_float * 1000.f) / 1000.f : tilt_keys;
+      if (field->max_float > field->min_float) value = fminf(field->max_float, fmaxf(field->min_float, value));
       if (value != engine_input_get_float(host, &rebuilt, mouse_field)) engine_input_set_float(host, &rebuilt, mouse_field, value);
       ui->mouse_axis_value = scheme == CONTROLS_CONTROLLER ? value : 0.0;
       ui->mouse_axis_written = engine_input_get_float(host, &rebuilt, mouse_field);
