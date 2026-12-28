@@ -380,9 +380,11 @@ static uint8_t *js_bytes(const char *p, size_t *size) {
 /* A stored attribute: {"<name>": {"<type>": value}}. */
 static const char *attribute(const char *item, const char *name, const char *type) { return js_get(js_get(item, name), type); }
 
+/* (a number is text too: {"N":"6.65"}; older and iOS records have their time and bike that way) */
 static bool attribute_text(const char *item, const char *name, char *out, size_t size) {
   out[0] = 0;
-  return js_text(attribute(item, name, "S"), out, size);
+  const char *value = attribute(item, name, "S");
+  return js_text(value ? value : attribute(item, name, "N"), out, size);
 }
 
 static int attribute_int(const char *item, const char *name) {
@@ -1033,7 +1035,7 @@ static bool read_records(job *j, const char *id) {
   text body = {0}, answer = {0}, from = {0};
   bool ok = false;
   char level[64] = "";
-  if (j->kind != JOB_LIST) snprintf(level, sizeof(level), ",\":l\":{\"S\":\"%d_%d_\"}", j->run.world, j->run.level);
+  if (j->kind != JOB_LIST) snprintf(level, sizeof(level), ",\":l\":{\"S\":\"%d_%d\"}", j->run.world, j->run.level);
   for (int page = 0; page < MAX_RECORD_PAGES; ++page) {
     text_free(&body);
     text_str(&body, "{\"TableName\":\"" RECORDS_TABLE "\",\"ProjectionExpression\":\"best_time_id,bike,#t\","
@@ -1052,10 +1054,12 @@ static bool read_records(job *j, const char *id) {
     text_str(&body, "}");
     if (body.failed || !store_read(j, "Query", body.data, &answer)) break;
     for (const char *item = js_first(js_get(answer.data, "Items")); item; item = js_next(item)) {
-      /* <world>_<level>_<kind of bike>; other names are of user created and event levels */
+      /* <world>_<level>_<kind of bike>, without the kind for the best of all; other names are of user created
+       * and event levels */
       char record[64], time_text[32];
-      int world, number, kind, at = 0;
-      if (!attribute_text(item, "best_time_id", record, sizeof(record)) || sscanf(record, "%3d_%3d_%3d%n", &world, &number, &kind, &at) != 3 || record[at]) continue;
+      int world, number, kind, at = 0, more = 0;
+      if (!attribute_text(item, "best_time_id", record, sizeof(record)) || sscanf(record, "%3d_%3d%n", &world, &number, &at) != 2) continue;
+      if (record[at] && (sscanf(record + at, "_%3d%n", &kind, &more) != 1 || record[at + more])) continue;
       if (world < 1 || number < 1 || !attribute_text(item, "time", time_text, sizeof(time_text))) continue;
       const int bike = attribute_int(item, "bike");
       candidate c = {0};
