@@ -4,7 +4,8 @@
  *   1. a short link is expanded by the site it belongs to, a full one already names the player id;
  *   2. an anonymous device id gets temporary read credentials from the game's token service;
  *   3. the player's row lists their opponents ("ops"), and a match's key is made of both ids;
- *   4. the matches are read without their ghosts, and the ghost of the chosen run on its own.
+ *   4. the matches are read without their ghosts, and the ghost of the chosen run on its own;
+ *   5. the player's single player records are rows of their own table, by level and kind of bike.
  * All of it runs on a background thread; the window only watches. */
 #include "br_replay.h"
 #include "br_ucl.h"
@@ -49,6 +50,9 @@
 #endif
 #define USERS_TABLE "bikerace_users_prod"
 #define MATCHES_TABLE "bikerace_game_sessions_prod"
+#define RECORDS_TABLE "bikerace_single_player_best_times_prod"
+#define RECORD_GHOST "frames" /* the attribute with a record's ghost; a candidate with it is a record, not a match */
+#define MAX_RECORD_PAGES 20
 
 #define MAX_DOWNLOAD (32u << 20)
 #define MAX_GHOST_TEXT (4u << 20) /* a ghost's samples, unpacked */
@@ -568,7 +572,7 @@ enum { JOB_FIND, JOB_LIST, JOB_FETCH, JOB_SAVE };
 
 /* A ride that counts, and where its ghost is. */
 typedef struct candidate {
-  char match[2 * ID_MAX + 2];
+  char match[2 * ID_MAX + 2]; /* of a record: <player id>/<record id> */
   char ghost[8]; /* the attribute that holds it */
   char player[64];
   float time;
@@ -963,6 +967,10 @@ static run *listed_run(job *j, int world, int level, int bike) {
  * race is its creator; the other player is the opponent. */
 static void check_race(job *j, const char *item, const char *turn, const char *id) {
   char key[8], creator[ID_MAX + 1], time_text[32], other[ID_MAX + 1];
+  /* the player's name, from their side of the match (a link to watch a record has none) */
+  attribute_text(item, "cru", other, sizeof(other));
+  const char *side = strcmp(other, id) == 0 ? "cna" : "ona";
+  if (!j->player[0]) attribute_text(item, side, j->player, sizeof(j->player));
 #define KEY(rest) (snprintf(key, sizeof(key), "%s%s", turn, rest), key)
   const int world = attribute_int(item, KEY("w")), level = attribute_int(item, KEY("l"));
   if (j->kind == JOB_LIST ? world < 1 || level < 1 : world != j->run.world || level != j->run.level) return;
@@ -983,9 +991,7 @@ static void check_race(job *j, const char *item, const char *turn, const char *i
   snprintf(c.ghost, sizeof(c.ghost), "%s", KEY(started ? "cd" : "od"));
 #undef KEY
   if (!attribute_text(item, "id", c.match, sizeof(c.match))) return;
-  /* the player's name, from their side of the match */
-  attribute_text(item, "cru", other, sizeof(other));
-  attribute_text(item, strcmp(other, id) == 0 ? "cna" : "ona", c.player, sizeof(c.player));
+  attribute_text(item, side, c.player, sizeof(c.player));
   if (!c.player[0]) snprintf(c.player, sizeof(c.player), "%s", j->player[0] ? j->player : "Player");
   run *r = j->kind == JOB_LIST ? listed_run(j, world, level, bike) : &j->run;
   if (r) keep_best(r, &c);
@@ -1019,6 +1025,64 @@ static bool read_matches(job *j, const char *id, const char *keys) {
   }
   text_free(&body);
   text_free(&answer);
+  return ok;
+}
+
+/* Adds the player's single player records: of j->run's level, or of every level of the game. */
+static bool read_records(job *j, const char *id) {
+  text body = {0}, answer = {0}, from = {0};
+  bool ok = false;
+  char level[64] = "";
+  if (j->kind != JOB_LIST) snprintf(level, sizeof(level), ",\":l\":{\"S\":\"%d_%d_\"}", j->run.world, j->run.level);
+  for (int page = 0; page < MAX_RECORD_PAGES; ++page) {
+    text_free(&body);
+    text_str(&body, "{\"TableName\":\"" RECORDS_TABLE "\",\"ProjectionExpression\":\"best_time_id,bike,#t\","
+                    "\"ExpressionAttributeNames\":{\"#t\":\"time\"},\"FilterExpression\":\"attribute_exists(" RECORD_GHOST ")\","
+                    "\"KeyConditionExpression\":\"player_id = :p");
+    if (level[0]) text_str(&body, " AND begins_with(best_time_id, :l)");
+    text_str(&body, "\",\"ExpressionAttributeValues\":{\":p\":{\"S\":\"");
+    text_str(&body, id);
+    text_str(&body, "\"}");
+    text_str(&body, level);
+    text_str(&body, "}");
+    if (from.data) {
+      text_str(&body, ",\"ExclusiveStartKey\":");
+      text_add(&body, from.data, from.size);
+    }
+    text_str(&body, "}");
+    if (body.failed || !store_read(j, "Query", body.data, &answer)) break;
+    for (const char *item = js_first(js_get(answer.data, "Items")); item; item = js_next(item)) {
+      /* <world>_<level>_<kind of bike>; other names are of user created and event levels */
+      char record[64], time_text[32];
+      int world, number, kind, at = 0;
+      if (!attribute_text(item, "best_time_id", record, sizeof(record)) || sscanf(record, "%3d_%3d_%3d%n", &world, &number, &kind, &at) != 3 || record[at]) continue;
+      if (world < 1 || number < 1 || !attribute_text(item, "time", time_text, sizeof(time_text))) continue;
+      const int bike = attribute_int(item, "bike");
+      candidate c = {0};
+      c.time = strtof(time_text, NULL);
+      if (bike < 0 || !(c.time > 0.f)) continue;
+      if (j->kind != JOB_LIST && (world != j->run.world || number != j->run.level)) continue;
+      if (j->kind != JOB_LIST && bike != j->run.bike) {
+        j->other_bike = true;
+        continue;
+      }
+      snprintf(c.match, sizeof(c.match), "%s/%s", id, record);
+      snprintf(c.ghost, sizeof(c.ghost), "%s", RECORD_GHOST);
+      snprintf(c.player, sizeof(c.player), "%s", j->player[0] ? j->player : "Player");
+      run *r = j->kind == JOB_LIST ? listed_run(j, world, number, bike) : &j->run;
+      if (r) keep_best(r, &c);
+    }
+    const char *next = js_get(answer.data, "LastEvaluatedKey"), *next_end = next ? js_skip(next) : NULL;
+    text_free(&from);
+    if (next_end) text_add(&from, next, (size_t)(next_end - next));
+    if (!next_end || from.failed || stopped(j)) {
+      ok = !from.failed && !stopped(j);
+      break;
+    }
+  }
+  text_free(&body);
+  text_free(&answer);
+  text_free(&from);
   return ok;
 }
 
@@ -1072,27 +1136,15 @@ static bool write_recording(job *j, const candidate *c, const char *ghost) {
   return true;
 }
 
-/* Reads the linked player's matches: into j->run, or every run into j->runs. */
-static bool find_runs(job *j) {
-  char id[ID_MAX + 1];
-  atomic_store(&j->stage, STAGE_LINK);
-  if (!find_player(j, id, j->player, sizeof(j->player))) return false;
-  atomic_store(&j->stage, STAGE_CONNECT);
-  if (!connect_store(j)) return false;
-
+static bool find_matches(job *j, const char *id) {
   /* the player's opponents */
   text body = {0}, user = {0}, keys = {0};
   bool ok = false;
   text_str(&body, "{\"TableName\":\"" USERS_TABLE "\",\"ProjectionExpression\":\"ops\",\"Key\":");
   add_key(&body, id);
   text_str(&body, "}");
-  atomic_store(&j->stage, STAGE_MATCHES);
   if (body.failed || !store_read(j, "GetItem", body.data, &user)) goto done;
-  const char *opponent = js_first(attribute(js_get(user.data, "Item"), "ops", "SS"));
-  if (!opponent) {
-    fail(j, "The player of this link has no matches.");
-    goto done;
-  }
+  const char *opponent = js_first(attribute(js_get(user.data, "Item"), "ops", "SS")); /* (none before the first match) */
   int in_read = 0, total = 0;
   while (opponent && total < MAX_MATCHES && !stopped(j)) {
     char other[ID_MAX + 1], match[2 * ID_MAX + 2];
@@ -1118,6 +1170,17 @@ done:
   text_free(&user);
   text_free(&keys);
   return ok;
+}
+
+/* Reads the linked player's matches and records: into j->run, or every run into j->runs. */
+static bool find_runs(job *j) {
+  char id[ID_MAX + 1];
+  atomic_store(&j->stage, STAGE_LINK);
+  if (!find_player(j, id, j->player, sizeof(j->player))) return false;
+  atomic_store(&j->stage, STAGE_CONNECT);
+  if (!connect_store(j)) return false;
+  atomic_store(&j->stage, STAGE_MATCHES);
+  return find_matches(j, id) && read_records(j, id);
 }
 
 /* --- saved runs ---
@@ -1246,8 +1309,9 @@ static bool load_ghost(const char *saved, const candidate *c, uint8_t **data, si
   return found;
 }
 
-/* The attribute with the time of a ghost's run: "ctct" for "ctcd". */
+/* The attribute with the time of a ghost's run: "ctct" for "ctcd", "time" for a record's. */
 static const char *ghost_time(const char *ghost, char out[8]) {
+  if (strcmp(ghost, RECORD_GHOST) == 0) return "time";
   snprintf(out, 8, "%s", ghost);
   if (out[0]) out[strlen(out) - 1] = 't';
   return out;
@@ -1273,8 +1337,9 @@ static bool save_ghosts(job *j) {
   long end;
   saved_ghost *list = list_ghosts(f, &have, &end);
   const candidate **wanted = (const candidate **)calloc((size_t)j->run_count, sizeof(*wanted));
+  /* (a record stays in the store, so its ghost can wait until it is clicked; a match's is gone two races later) */
   for (int i = 0; wanted && i < j->run_count; ++i)
-    if (!find_ghost(list, have, &j->runs[i].best[0])) wanted[left++] = &j->runs[i].best[0];
+    if (strcmp(j->runs[i].best[0].ghost, RECORD_GHOST) != 0 && !find_ghost(list, have, &j->runs[i].best[0])) wanted[left++] = &j->runs[i].best[0];
   free(list);
   fseek(f, end, SEEK_SET);
   text body = {0}, answer = {0};
@@ -1354,19 +1419,31 @@ static bool fetch_ghost(job *j) {
     atomic_store(&j->stage, STAGE_GHOST);
     text_free(&body);
     /* a batch of one: the game only reads matches in batches, and the store takes no other read of them */
-    text_str(&body, "{\"RequestItems\":{\"" MATCHES_TABLE "\":{\"ProjectionExpression\":\"");
+    const char *record = strcmp(c->ghost, RECORD_GHOST) == 0 ? strchr(c->match, '/') : NULL;
+    const char *table = record ? RECORDS_TABLE : MATCHES_TABLE;
+    text_str(&body, "{\"RequestItems\":{\"");
+    text_str(&body, table);
+    text_str(&body, "\":{\"ProjectionExpression\":\"");
     text_str(&body, c->ghost);
-    text_str(&body, ",");
-    text_str(&body, ghost_time(c->ghost, time_key));
-    text_str(&body, "\",\"Keys\":[");
-    add_key(&body, c->match);
+    text_str(&body, record ? ",#t\",\"ExpressionAttributeNames\":{\"#t\":\"time\"},\"Keys\":[" : ",");
+    if (record) {
+      text_str(&body, "{\"player_id\":{\"S\":\"");
+      text_add(&body, c->match, (size_t)(record - c->match));
+      text_str(&body, "\"},\"best_time_id\":{\"S\":\"");
+      text_str(&body, record + 1);
+      text_str(&body, "\"}}");
+    } else {
+      text_str(&body, ghost_time(c->ghost, time_key));
+      text_str(&body, "\",\"Keys\":[");
+      add_key(&body, c->match);
+    }
     text_str(&body, "]}}}");
     const char *item = NULL;
     for (int attempt = 0; attempt < 5 && !item && !stopped(j); ++attempt) {
       if (attempt) pause_ms(200 << attempt);
       if (body.failed || !store_read(j, "BatchGetItem", body.data, &answer)) goto done;
-      item = js_first(js_get(js_get(answer.data, "Responses"), MATCHES_TABLE));
-      if (!js_get(js_get(answer.data, "UnprocessedKeys"), MATCHES_TABLE)) break;
+      item = js_first(js_get(js_get(answer.data, "Responses"), table));
+      if (!js_get(js_get(answer.data, "UnprocessedKeys"), table)) break;
     }
     packed = item ? ghost_in(item, c, &size) : NULL;
   unpack:
@@ -1401,7 +1478,7 @@ static bool search(job *j) {
   if (j->kind == JOB_SAVE) return save_ghosts(j);
   if (!find_runs(j)) return false;
   if (j->kind == JOB_FIND) return fetch_ghost(j);
-  if (j->run_count == 0) return fail(j, "This player's matches have no finished runs.");
+  if (j->run_count == 0) return fail(j, "This player has no finished runs.");
   qsort(j->runs, (size_t)j->run_count, sizeof(run), run_order);
   return true;
 }
@@ -1940,9 +2017,9 @@ bool br_replay_maps(const ft_engine_api *engine, br_replay_describe describe, un
   }
 
   static char filter[64];
-  if (g_many && g_found_count > 0) {
+  if (g_found_count > 0) {
     igSetNextItemWidth(260.f);
-    igInputTextWithHint("##filter", "Map, bike or player", filter, sizeof(filter), 0, NULL, NULL);
+    igInputTextWithHint("##filter", g_many ? "Map, bike or player" : "Map or bike", filter, sizeof(filter), 0, NULL, NULL);
   }
   const ImGuiTableFlags flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_ScrollY;
   if (g_found_count > 0 && igBeginTable(g_many ? "players' runs" : "runs", g_many ? 4 : 3, flags, (ImVec2){0, 0}, 0)) {
@@ -1960,7 +2037,7 @@ bool br_replay_maps(const ft_engine_api *engine, br_replay_describe describe, un
       if (grown) shown = grown, room = g_found_count;
     }
     for (int i = 0; i < g_found_count && i < room; ++i)
-      if (!g_many || found_matches(&g_found[i], filter)) shown[count++] = i;
+      if (found_matches(&g_found[i], filter)) shown[count++] = i;
     ImGuiListClipper *clipper = ImGuiListClipper_ImGuiListClipper(); /* a file's links can have thousands of runs */
     ImGuiListClipper_Begin(clipper, count, -1.f);
     while (ImGuiListClipper_Step(clipper))
