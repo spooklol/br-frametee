@@ -190,7 +190,7 @@ static const ft_input_schema kInputSchema = {
 
 /* ---- properties -------------------------------------------------------------- */
 
-enum { PROP_BIKE = 0, PROP_BIKE_NAME, PROP_POSITION, PROP_VELOCITY, PROP_STATE, PROP_REAR_TOUCH, PROP_FRONT_TOUCH, PROP_COUNT };
+enum { PROP_BIKE = 0, PROP_BIKE_NAME, PROP_POSITION, PROP_VELOCITY, PROP_STATE, PROP_REAR_TOUCH, PROP_FRONT_TOUCH, PROP_BIKE_STYLE, PROP_COUNT };
 
 static const ft_prop_desc kPlayerProps[PROP_COUNT] = {
     /* Which bike the track rides, as a bike code (bike_code): the game's bike type for a vanilla
@@ -202,6 +202,9 @@ static const ft_prop_desc kPlayerProps[PROP_COUNT] = {
     {"state", "Drive state", "Bike", NULL, FT_VALUE_INT, 0, 0.0, 0.0},
     {"rear_touch", "Rear wheel on ground", "Bike", NULL, FT_VALUE_BOOL, 0, 0.0, 0.0},
     {"front_touch", "Front wheel on ground", "Bike", NULL, FT_VALUE_BOOL, 0, 0.0, 0.0},
+    /* The look picked for the bike (kBikeStyles): its game type * 10 + the style, 0 for the bike's own look.
+     * It names the bike so that it only applies to that one. */
+    {"bike_style", "Bike style", "Bike", NULL, FT_VALUE_INT, FT_PROP_WRITABLE | FT_PROP_STARTING, 0.0, 0.0},
 };
 
 /* The wheels, as entities of their own so the editor's prediction draws where each one goes
@@ -274,7 +277,9 @@ struct ft_world {
   /* The last tick's inputs, for display: bit IN_THROTTLE, IN_BRAKE, IN_ABILITY, IN_ABILITY2. It sits in what
    * was the padding at the end, so a saved world keeps its size (older ones have 0 here). */
   uint8_t held;
+  uint8_t style; /* the bike's look: 1 + its place in kBikeStyles, 0 for its own; in the padding too */
 };
+_Static_assert(offsetof(ft_world, style) < offsetof(ft_world, cam_half) + sizeof(float) + _Alignof(ft_world), "ft_world.style must stay in the padding");
 _Static_assert(sizeof(ft_world) == (offsetof(ft_world, cam_half) + sizeof(float) + _Alignof(ft_world) - 1) / _Alignof(ft_world) * _Alignof(ft_world),
                "ft_world.held must stay in the padding: projects store this struct");
 
@@ -380,6 +385,7 @@ typedef struct br_bike_sprite {
   ft_texture *texture;
   ft_atlas *atlas;
   uint32_t width, height;
+  uint32_t art_size; /* the whole picture's width (bodies only) */
   int state; /* 0 not loaded, 1 loaded, -1 absent/unreadable */
 } br_bike_sprite;
 
@@ -444,6 +450,54 @@ static br_bike_sprite g_map_atlases[MAP_ATLAS_COUNT];
 static br_bike_sprite g_track_textures[6];
 static const char *const kTrackTextureFiles[6] = {"pista_mundo1.webp", "pista_mundo2.webp", "pista_mundo3.webp",
                                                    "pista_mundo4.webp", "pista_mundo5.webp", "pista_mundo6.webp"};
+
+/* The styles a bike can be given instead of its own look, which is style 1 in the game (its skins, from 8.34.2 on;
+ * the table Ca/X there). The art is mNN_skinK.webp; its crop and its shift from the bike's own art are in
+ * the art's pixels. */
+typedef struct br_bike_style {
+  uint8_t type, style; /* the game's bike type, and which style: 1 or 2 past its own */
+  const char *file;    /* in bike_assets/ */
+  float crop_w, crop_h, shift_x, shift_y;
+} br_bike_style;
+
+static const br_bike_style kBikeStyles[] = {
+    {3, 1, "m13_skin1.webp", 212.f, 175.f, -3.22f, 4.48f}, {3, 2, "m13_skin2.webp", 222.f, 186.f, -7.99f, 10.57f},
+    {4, 1, "m15_skin1.webp", 198.f, 162.f, -3.5f, -1.5f}, {4, 2, "m15_skin2.webp", 199.f, 164.f, -3.0f, -2.5f},
+    {5, 1, "m14_skin1.webp", 218.f, 176.f, -1.0f, -0.5f}, {5, 2, "m14_skin2.webp", 218.f, 177.f, -1.0f, -1.0f},
+    {6, 1, "m11_skin1.webp", 203.f, 204.f, 0.5f, -8.07f}, {6, 2, "m11_skin2.webp", 203.f, 166.f, 0.5f, 1.82f},
+    {7, 1, "m02_skin1.webp", 187.f, 170.f, -0.5f, -3.0f}, {7, 2, "m02_skin2.webp", 187.f, 165.f, -0.5f, -0.5f},
+    {8, 1, "m03_skin1.webp", 187.f, 174.f, -0.5f, -5.0f}, {8, 2, "m03_skin2.webp", 187.f, 167.f, -0.5f, -1.5f},
+    {9, 1, "m04_skin1.webp", 188.f, 169.f, 0.0f, -2.5f}, {9, 2, "m04_skin2.webp", 188.f, 169.f, 0.0f, -2.5f},
+    {10, 1, "m12_skin1.webp", 218.f, 185.f, -8.46f, -0.27f}, {10, 2, "m12_skin2.webp", 227.f, 175.f, -12.71f, 5.38f},
+    {11, 1, "m07_skin1.webp", 194.f, 166.f, -1.0f, 0.5f}, {11, 2, "m07_skin2.webp", 194.f, 166.f, -1.0f, 0.5f},
+    {12, 1, "m10_skin1.webp", 264.f, 146.f, 0.44f, -7.96f}, {12, 2, "m10_skin2.webp", 262.f, 168.f, 1.76f, 4.18f},
+    {13, 1, "m01_skin1.webp", 210.f, 180.f, -2.0f, -1.0f}, {13, 2, "m01_skin2.webp", 209.f, 178.f, -2.5f, 0.0f},
+    {15, 1, "m08_skin1.webp", 187.f, 185.f, -4.0f, -7.5f}, {15, 2, "m08_skin2.webp", 188.f, 169.f, -3.5f, 0.5f},
+    {16, 1, "m18_skin1.webp", 246.f, 144.f, 2.88f, -7.76f}, {16, 2, "m18_skin2.webp", 246.f, 143.f, 5.02f, -6.24f},
+    {22, 1, "m28_skin1.webp", 219.f, 195.f, -1.78f, -5.24f}, {22, 2, "m28_skin2.webp", 213.f, 191.f, -0.5f, -1.0f},
+    {23, 1, "m31_skin1.webp", 203.f, 189.f, 0.87f, 1.74f}, {23, 2, "m31_skin2.webp", 212.f, 190.f, -4.88f, 2.62f},
+    {24, 1, "m26_skin1.webp", 207.f, 185.f, -0.5f, -2.09f}, {24, 2, "m26_skin2.webp", 207.f, 185.f, -0.5f, -2.09f},
+    {25, 1, "m30_skin1.webp", 211.f, 190.f, -1.0f, -14.0f}, {25, 2, "m30_skin2.webp", 211.f, 186.f, -1.0f, -12.0f},
+    {26, 1, "m29_skin1.webp", 213.f, 197.f, -2.84f, -1.8f}, {26, 2, "m29_skin2.webp", 213.f, 199.f, -2.84f, -2.91f},
+    {27, 1, "m25_skin1.webp", 215.f, 187.f, -0.5f, -0.6f}, {27, 2, "m25_skin2.webp", 216.f, 188.f, 0.0f, -2.12f},
+    {28, 1, "m27_skin1.webp", 204.f, 185.f, -0.5f, 0.5f}, {28, 2, "m27_skin2.webp", 205.f, 186.f, 0.0f, 0.0f},
+    {29, 1, "m33_skin1.webp", 202.f, 190.f, -0.5f, -0.5f}, {29, 2, "m33_skin2.webp", 203.f, 190.f, 0.0f, -0.5f},
+    {30, 1, "m32_skin1.webp", 210.f, 195.f, 5.47f, -0.22f}, {30, 2, "m32_skin2.webp", 210.f, 194.f, 5.47f, 0.26f},
+    {31, 1, "m34_skin1.webp", 215.f, 192.f, 0.0f, 0.0f}, {31, 2, "m34_skin2.webp", 215.f, 194.f, 0.0f, -0.97f},
+    {32, 1, "m35_skin1.webp", 196.f, 191.f, 0.5f, 0.0f}, {32, 2, "m35_skin2.webp", 196.f, 191.f, 0.5f, 0.0f},
+    {33, 1, "m36_skin1.webp", 201.f, 201.f, -0.5f, -0.47f}, {33, 2, "m36_skin2.webp", 200.f, 197.f, -1.0f, 1.47f},
+    {34, 1, "m37_skin1.webp", 204.f, 194.f, -0.5f, 0.81f}, {34, 2, "m37_skin2.webp", 204.f, 194.f, -0.5f, 0.81f},
+};
+#define BR_STYLE_COUNT ((int)(sizeof(kBikeStyles) / sizeof(kBikeStyles[0])))
+static br_bike_sprite g_style_sprites[BR_STYLE_COUNT];
+static int8_t g_style_files[BR_STYLE_COUNT]; /* whether its art is there: 0 not looked yet, 1 yes, -1 no */
+
+/* The place in kBikeStyles of a bike type's style, or -1. */
+static int bike_style_find(int32_t type, int64_t style) {
+  for (int i = 0; i < BR_STYLE_COUNT; ++i)
+    if (kBikeStyles[i].type == type && kBikeStyles[i].style == style) return i;
+  return -1;
+}
 
 static const char *bike_sprite_file(int32_t bike) { return bike_visual(bike)->sprite; }
 
@@ -801,16 +855,17 @@ static bool decode_webp(const uint8_t *bytes, size_t size, uint8_t **pixels, uin
 }
 #endif
 
-static void bike_sprite_load(const ft_engine_api *engine, int32_t bike) {
-  if (!engine || bike < 0 || bike >= (int32_t)(sizeof(g_bike_sprites) / sizeof(g_bike_sprites[0]))) return;
-  br_bike_sprite *sprite = &g_bike_sprites[bike];
+/* Reads one body drawing from bike_assets/: the top left crop_w by crop_h of it, in fractions of the picture
+ * or, for `in_pixels`, in pixels. */
+static void body_sprite_load(const ft_engine_api *engine, br_bike_sprite *sprite, const char *file, float crop_w, float crop_h,
+                             bool in_pixels) {
   if (sprite->state) return;
   sprite->state = -1;
 #ifdef BR_HAS_FFMPEG
   if (!engine->resolve_data_path || !engine->read_file || !engine->texture_create || !engine->atlas_create) return;
-  if (!bike_sprite_file(bike)[0]) return;
+  if (!file[0]) return;
   char relative[96], path[1024];
-  snprintf(relative, sizeof(relative), "bike_assets/%s", bike_sprite_file(bike));
+  snprintf(relative, sizeof(relative), "bike_assets/%s", file);
   engine->resolve_data_path(relative, path, sizeof(path));
   void *source = NULL;
   size_t source_size = 0;
@@ -824,8 +879,10 @@ static void bike_sprite_load(const ft_engine_api *engine, int32_t bike) {
   sprite->texture = engine->texture_create(&td);
   free(pixels);
   if (!sprite->texture) return;
-  const br_bike_visual *visual = bike_visual(bike);
-  ft_sprite_rect rect = {0, 0, (uint32_t)(width * visual->crop_w), (uint32_t)(height * visual->crop_h)};
+  sprite->art_size = width;
+  ft_sprite_rect rect = {0, 0, (uint32_t)(in_pixels ? crop_w : width * crop_w), (uint32_t)(in_pixels ? crop_h : height * crop_h)};
+  if (in_pixels && rect.w > width) rect.w = width;
+  if (in_pixels && rect.h > height) rect.h = height;
   ft_atlas_desc ad = {sizeof(ad), sprite->texture, &rect, 1, 1024}; /* one draw per bike with this art */
   sprite->atlas = engine->atlas_create(&ad);
   if (!sprite->atlas) {
@@ -837,8 +894,35 @@ static void bike_sprite_load(const ft_engine_api *engine, int32_t bike) {
   sprite->height = rect.h;
   sprite->state = 1;
 #else
-  (void)bike_sprite_file;
+  (void)file, (void)crop_w, (void)crop_h, (void)in_pixels;
 #endif
+}
+
+static void bike_sprite_load(const ft_engine_api *engine, int32_t bike) {
+  if (!engine || bike < 0 || bike >= (int32_t)(sizeof(g_bike_sprites) / sizeof(g_bike_sprites[0]))) return;
+  body_sprite_load(engine, &g_bike_sprites[bike], bike_sprite_file(bike), bike_visual(bike)->crop_w, bike_visual(bike)->crop_h, false);
+}
+
+/* A style's art, NULL when there is none (an import from before 8.34.2). */
+static const br_bike_sprite *style_sprite(const ft_engine_api *engine, int index) {
+  if (!engine || index < 0 || index >= BR_STYLE_COUNT) return NULL;
+  br_bike_sprite *sprite = &g_style_sprites[index];
+  body_sprite_load(engine, sprite, kBikeStyles[index].file, kBikeStyles[index].crop_w, kBikeStyles[index].crop_h, true);
+  return sprite->state == 1 ? sprite : NULL;
+}
+
+/* Whether a style's art is there, without loading it. */
+static bool style_has_art(const ft_engine_api *engine, int index) {
+  if (index < 0 || index >= BR_STYLE_COUNT || !engine->resolve_data_path) return false;
+  if (!g_style_files[index]) {
+    char relative[96], path[1024];
+    snprintf(relative, sizeof(relative), "bike_assets/%s", kBikeStyles[index].file);
+    engine->resolve_data_path(relative, path, sizeof(path));
+    FILE *f = fopen(path, "rb");
+    if (f) fclose(f);
+    g_style_files[index] = f ? 1 : -1;
+  }
+  return g_style_files[index] > 0;
 }
 
 /* The shared wheel's three drawings in a world atlas: e0.v, e0.w, e0.x. */
@@ -1011,15 +1095,48 @@ static void draw_wheel_sprite(const ft_engine_api *api, const ft_level *L, int i
   api->draw_sprites(sprite->atlas, 4.9f, &draw, 1);
 }
 
+/* A pipeline for ft_vertex meshes with one texture, from shaders/<name>.vert.spv and .frag.spv; NULL if it fails. */
+static ft_pipeline *mesh_pipeline_load(const ft_engine_api *api, const char *name) {
+  if (!api || !api->resolve_data_path || !api->read_file || !api->pipeline_create) return NULL;
+  char relative[64], vert_path[1024], frag_path[1024], msg[160];
+  snprintf(relative, sizeof(relative), "shaders/%s.vert.spv", name);
+  api->resolve_data_path(relative, vert_path, sizeof(vert_path));
+  snprintf(relative, sizeof(relative), "shaders/%s.frag.spv", name);
+  api->resolve_data_path(relative, frag_path, sizeof(frag_path));
+  void *vert = NULL, *frag = NULL;
+  size_t vert_size = 0, frag_size = 0;
+  if (!api->read_file(vert_path, &vert, &vert_size) || !api->read_file(frag_path, &frag, &frag_size)) {
+    api->free_file_data(vert);
+    api->free_file_data(frag);
+    snprintf(msg, sizeof(msg), "Could not read the %s shaders (data/games/bikerace/shaders): that art is off.", name);
+    if (api->log) api->log(FT_LOG_ERROR, "BikeRace", msg);
+    return NULL;
+  }
+  const ft_vertex_attr attrs[] = {{0, offsetof(ft_vertex, pos), FT_VERTEX_FLOAT2},
+                                  {1, offsetof(ft_vertex, color), FT_VERTEX_FLOAT3},
+                                  {2, offsetof(ft_vertex, uv), FT_VERTEX_FLOAT2}};
+  const ft_pipeline_desc desc = {.struct_size = sizeof(desc), .vertex_spirv = vert, .vertex_spirv_size = vert_size,
+                                 .fragment_spirv = frag, .fragment_spirv_size = frag_size, .instance_attrs = attrs,
+                                 .instance_attr_count = 3, .instance_stride = 0, .texture_count = 1, .alpha_blend = true};
+  ft_pipeline *pipeline = api->pipeline_create(&desc);
+  api->free_file_data(vert);
+  api->free_file_data(frag);
+  snprintf(msg, sizeof(msg), "Could not create the %s pipeline: that art is off.", name);
+  if (!pipeline && api->log) api->log(FT_LOG_ERROR, "BikeRace", msg);
+  return pipeline;
+}
+
 /* ---- the Bike Race Offline mod's Magnet, Monster and Plane art --------------------------------------
  * In <data dir>/offline_assets/, written by tools/offline_art.py from the mod's folder: its own pictures,
  * and the parts it paints at run time (the monster's tire, shock piston and coil, the plane's tire). A
  * folder of its own, so removing or reimporting the APKs leaves it. Missing art: the Regular bike's. */
 enum { OFF_MAGNET_BODY, OFF_MAGNET_WHEEL, OFF_MONSTER_BODY, OFF_MONSTER_TIRE, OFF_MONSTER_PISTON, OFF_MONSTER_HOUSING,
-       OFF_PLANE_BODY, OFF_PLANE_TIRE, OFF_PMP_BODY, OFF_PMGP_BODY, OFF_ART_COUNT };
+       OFF_PLANE_BODY, OFF_PLANE_TIRE, OFF_PMP_BODY, OFF_PMGP_BODY, OFF_PHASE_BODY, OFF_PHASE_WHEEL, OFF_ART_COUNT };
 static const char *const kOfflineArtFiles[OFF_ART_COUNT] = {
     "magnet_body.png", "magnet_wheel.png", "monster-bike-body.png", "monster_tire.png", "monster_piston.png",
-    "monster_housing.png", "plane-bike-body.png", "plane_tire.png", "phase-monster-plane-body.png", "phase-magnet-plane-body.png"};
+    "monster_housing.png", "plane-bike-body.png", "plane_tire.png", "phase-monster-plane-body.png", "phase-magnet-plane-body.png",
+    /* Bike Race Deluxe's Phase Bike; adding its APK brings them too (import_phase_art) */
+    "phase_body.png", "phase_wheel.png"};
 static br_bike_sprite g_offline_art[OFF_ART_COUNT];
 
 static void offline_art_load(const ft_engine_api *engine, int index) {
@@ -1146,8 +1263,26 @@ static void pack_pictures_destroy(const ft_engine_api *engine) {
   }
 }
 
+/* Bike art shown in a panel: the ids it has there, kept until the art is let go. */
+static struct {
+  ft_texture *texture;
+  uint64_t id;
+} g_panel_textures[256];
+static int g_panel_texture_count;
+
+static uint64_t panel_texture(const ft_engine_api *engine, ft_texture *texture) {
+  for (int i = 0; i < g_panel_texture_count; ++i)
+    if (g_panel_textures[i].texture == texture) return g_panel_textures[i].id;
+  if (!texture || !engine->imgui_texture_id || g_panel_texture_count == (int)(sizeof(g_panel_textures) / sizeof(g_panel_textures[0]))) return 0;
+  g_panel_textures[g_panel_texture_count].texture = texture;
+  return g_panel_textures[g_panel_texture_count++].id = engine->imgui_texture_id(texture);
+}
+
 static void bike_sprites_destroy(const ft_engine_api *engine) {
   if (!engine) return;
+  for (int i = 0; i < g_panel_texture_count; ++i)
+    if (g_panel_textures[i].id && engine->imgui_texture_release) engine->imgui_texture_release(g_panel_textures[i].id);
+  g_panel_texture_count = 0;
   pack_pictures_destroy(engine);
   for (size_t i = 0; i < sizeof(g_offline_art) / sizeof(g_offline_art[0]); ++i) {
     if (g_offline_art[i].atlas && engine->atlas_destroy) engine->atlas_destroy(g_offline_art[i].atlas);
@@ -1158,6 +1293,12 @@ static void bike_sprites_destroy(const ft_engine_api *engine) {
     if (g_bike_sprites[i].atlas && engine->atlas_destroy) engine->atlas_destroy(g_bike_sprites[i].atlas);
     if (g_bike_sprites[i].texture && engine->texture_destroy) engine->texture_destroy(g_bike_sprites[i].texture);
     memset(&g_bike_sprites[i], 0, sizeof(g_bike_sprites[i]));
+  }
+  for (int i = 0; i < BR_STYLE_COUNT; ++i) {
+    if (g_style_sprites[i].atlas && engine->atlas_destroy) engine->atlas_destroy(g_style_sprites[i].atlas);
+    if (g_style_sprites[i].texture && engine->texture_destroy) engine->texture_destroy(g_style_sprites[i].texture);
+    memset(&g_style_sprites[i], 0, sizeof(g_style_sprites[i]));
+    g_style_files[i] = 0;
   }
   for (size_t i = 0; i < sizeof(g_wheel_sprites) / sizeof(g_wheel_sprites[0]); ++i) {
     if (g_wheel_sprites[i].atlas && engine->atlas_destroy) engine->atlas_destroy(g_wheel_sprites[i].atlas);
@@ -2073,18 +2214,27 @@ static bool entity_prop_get(ft_game *game, const ft_world *w, uint32_t entity_cl
     out->kind = FT_VALUE_BOOL;
     out->as.b = w->bike.front_touch;
     return true;
+  case PROP_BIKE_STYLE:
+    out->kind = FT_VALUE_INT;
+    out->as.i = w->style > 0 && w->style <= BR_STYLE_COUNT ? kBikeStyles[w->style - 1].type * 10 + kBikeStyles[w->style - 1].style : 0;
+    return true;
   default:
     return false;
   }
 }
 
-/* Only the bike can be set, and only on a world that has not started: the bike is placed at the
+/* Only the bike and its look can be set, and only on a world that has not started: the bike is placed at the
  * level's start exactly as the game places it, so a run stays identical to the game's. Physics
  * state is read-only, since editing it mid-run could not be reproduced in the game. */
 static bool entity_prop_set(ft_game *game, ft_world *w, uint32_t entity_class, int32_t entity, uint32_t prop, const ft_value *value) {
   (void)game;
-  if (!w || !value || entity_class != 0 || entity != 0 || prop != PROP_BIKE || value->kind != FT_VALUE_INT) return false;
+  if (!w || !value || entity_class != 0 || entity != 0 || value->kind != FT_VALUE_INT) return false;
   if (w->tick != 0) return false;
+  if (prop == PROP_BIKE_STYLE) {
+    w->style = value->as.i > 0 ? (uint8_t)(1 + bike_style_find((int32_t)(value->as.i / 10), value->as.i % 10)) : 0;
+    return true;
+  }
+  if (prop != PROP_BIKE) return false;
   br_bike_spawn(&w->bike, w->level ? &w->level->track : NULL, bike_from_code(value->as.i));
   return true;
 }
@@ -2284,6 +2434,87 @@ static void draw_monster_shock(const ft_engine_api *api, const ft_level *L, br_v
   draw_offline_art(api, L, OFF_MONSTER_HOUSING, (br_vec){from.x + dx * at, from.y + dy * at}, coil, .066f, angle, opacity, 4.96f);
 }
 
+/* ---- the Phase Bike's body, as Bike Race Deluxe draws it (MaxPhaseArt): a grid over the picture whose
+ * fork follows the front wheel and whose swingarm follows the rear one. */
+
+/* The grid's lines, in the picture's pixels; the last ones are the crop's (the Ghost bike's e0.J on 512). */
+static const float kPhaseColumns[] = {0.f, 42.f, 60.41f, 80.f, 106.f, 146.f, 241.f, 263.f, 282.f, 302.f, 320.52f, 342.f, 369.f, 400.f};
+static const float kPhaseRows[] = {0.f, 222.f, 243.f, 261.f, 277.f, 288.f, 303.f, 315.41f, 320.2f, 337.f, 340.f};
+enum { PHASE_COLUMNS = sizeof(kPhaseColumns) / sizeof(kPhaseColumns[0]), PHASE_ROWS = sizeof(kPhaseRows) / sizeof(kPhaseRows[0]) };
+static ft_mesh *g_phase_mesh;
+static ft_pipeline *g_phase_pipeline;
+static bool g_phase_failed; /* the shaders or the mesh would not load: not retried every frame */
+
+static float phase_ease(float t) {
+  t = fmaxf(0.f, fminf(1.f, t));
+  return t * t * (3.f - t * 2.f);
+}
+
+static bool phase_body_ready(const ft_engine_api *api) {
+  if (g_phase_mesh && g_phase_pipeline) return true;
+  if (g_phase_failed || !api->mesh_create || !api->draw_mesh || !api->camera_get) return false;
+  g_phase_failed = true; /* until both are made below */
+  ft_vertex vertices[PHASE_ROWS * PHASE_COLUMNS];
+  uint32_t indices[(PHASE_ROWS - 1) * (PHASE_COLUMNS - 1) * 6], n = 0;
+  memset(vertices, 0, sizeof(vertices));
+  /* the axles in the picture are (60.41, 315.41) and (320.52, 320.2): turned and sized onto the wheels' places */
+  const float span = hypotf(260.11f, 4.79f), unit = .37f / span, c = 260.11f / span, s = 4.79f / span;
+  for (int r = 0; r < PHASE_ROWS; ++r)
+    for (int k = 0; k < PHASE_COLUMNS; ++k) {
+      ft_vertex *v = &vertices[r * PHASE_COLUMNS + k];
+      const float px = kPhaseColumns[k], py = kPhaseRows[r], x = px - 190.465f, y = 317.805f - py;
+      v->pos = (ft_vec2){unit * (c * x - s * y) - .015f, unit * (s * x + c * y) - .2f};
+      v->color[0] = phase_ease((py - 222.f) / 78.f) * (1.f - phase_ease((fabsf(px - ((py - 320.2f) * .35f + 320.52f)) - 20.f) / 19.f));
+      v->color[1] = phase_ease((py - 277.f) / 26.f) * (1.f - phase_ease((px - 99.f) / 47.f));
+      v->uv = (ft_vec2){px / 512.f, py / 512.f};
+      if (r + 1 < PHASE_ROWS && k + 1 < PHASE_COLUMNS) {
+        const uint32_t at = (uint32_t)(r * PHASE_COLUMNS + k), below = at + PHASE_COLUMNS;
+        const uint32_t quad[6] = {below, below + 1, at, below + 1, at + 1, at};
+        memcpy(&indices[n], quad, sizeof(quad));
+        n += 6;
+      }
+    }
+  if (!g_phase_pipeline) g_phase_pipeline = mesh_pipeline_load(api, "phase");
+  if (g_phase_pipeline && !g_phase_mesh)
+    g_phase_mesh = api->mesh_create(vertices, PHASE_ROWS * PHASE_COLUMNS, sizeof(ft_vertex), indices, n);
+  g_phase_failed = !g_phase_mesh || !g_phase_pipeline;
+  return !g_phase_failed;
+}
+
+/* `centre` is where the body's own frame has its origin, and `angle` its turn. */
+static void draw_phase_body(const ft_engine_api *api, const ft_level *L, br_vec centre, float angle, const br_vec pos[BR_MASS_COUNT],
+                            float opacity) {
+  const float c = cosf(angle), s = sinf(angle);
+  if (!phase_body_ready(api)) { /* the picture as it is, without the suspension */
+    const float unit = .37f / hypotf(260.11f, 4.79f), x = 256.f - 190.465f, y = 317.805f - 256.f, tilt = atan2f(4.79f, 260.11f);
+    draw_offline_art(api, L, OFF_PHASE_BODY,
+                     offset_turned(centre, c, s, unit * (cosf(tilt) * x - sinf(tilt) * y) - .015f, unit * (sinf(tilt) * x + cosf(tilt) * y) - .2f),
+                     unit * 512.f, unit * 512.f, angle + tilt, opacity, 5.f);
+    return;
+  }
+  ft_camera camera = {0};
+  camera.struct_size = sizeof(camera);
+  api->camera_get(&camera);
+  const float fx = pos[BR_FRONT].x - centre.x, fy = pos[BR_FRONT].y - centre.y;
+  const float rx = pos[BR_REAR].x - centre.x, ry = pos[BR_REAR].y - centre.y;
+  const ft_vec2 at = to_view(L, centre);
+  const float uniforms[16] = {camera.visible.x, camera.visible.y, camera.visible.w, camera.visible.h,
+                              at.x, at.y, c, s,
+                              fx * c + fy * s - .17f, fy * c - fx * s + .2f, rx * c + ry * s + .2f, ry * c - rx * s + .2f,
+                              1.f, 1.f, 1.f, opacity};
+  ft_texture *textures[] = {g_offline_art[OFF_PHASE_BODY].texture};
+  api->draw_mesh(g_phase_pipeline, 5.f, g_phase_mesh, textures, 1, uniforms, sizeof(uniforms));
+}
+
+static void phase_body_destroy(const ft_engine_api *engine) {
+  if (!engine) return;
+  if (g_phase_mesh && engine->mesh_destroy) engine->mesh_destroy(g_phase_mesh);
+  if (g_phase_pipeline && engine->pipeline_destroy) engine->pipeline_destroy(g_phase_pipeline);
+  g_phase_mesh = NULL;
+  g_phase_pipeline = NULL;
+  g_phase_failed = false;
+}
+
 /* The offline mod's bikes as it draws them (MaxBikeArt/MaxWheels for the magnet, MaxMonsterArt.drawBike,
  * MaxPlaneArt.NativeBody.draw); the body layout for all three is the Regular bike's (the mod's visualMap).
  * False when the art is missing, so the Regular bike is drawn instead. */
@@ -2294,6 +2525,15 @@ static bool draw_offline_bike(const ft_engine_api *api, const ft_level *L, const
   static const int plane[] = {OFF_PLANE_BODY, OFF_PLANE_TIRE};
   const float wheelbase = atan2f(pos[BR_FRONT].y - pos[BR_REAR].y, pos[BR_FRONT].x - pos[BR_REAR].x);
   const float front_turn = b->m[BR_FRONT].angle * .01745329252f, rear_turn = b->m[BR_REAR].angle * .01745329252f;
+  if (ability == BR_ABILITY_PHASE) {
+    static const int phase[] = {OFF_PHASE_BODY, OFF_PHASE_WHEEL};
+    if (!offline_art_ready(api, phase, 2)) return false;
+    draw_offline_art(api, L, OFF_PHASE_WHEEL, pos[BR_FRONT], .2f, .2f, front_turn, opacity, 4.9f);
+    draw_offline_art(api, L, OFF_PHASE_WHEEL, pos[BR_REAR], .2f, .2f, rear_turn, opacity, 4.9f);
+    /* on the Ghost bike's layout (K.Q (0, -0.01)), which Deluxe gives it */
+    if (!b->crashed) draw_phase_body(api, L, offset_turned(pos[BR_RIDER], cosf(wheelbase), sinf(wheelbase), 0.f, -.12f), wheelbase, pos, opacity);
+    return true;
+  }
   if (ability == BR_ABILITY_PHASE_MONSTER_PLANE) {
     /* The three in one: the Monster's tires and shocks, the Plane's body in Phase's colours where the Monster's
      * chassis goes (a little bigger, to sit on the big tires), and the Plane's wake from its tail fin. */
@@ -2361,7 +2601,7 @@ static bool draw_offline_bike(const ft_engine_api *api, const ft_level *L, const
 }
 
 static void draw_bike_sprite(const ft_engine_api *api, const ft_level *L, const br_bike *b, const br_vec pos[BR_MASS_COUNT], float opacity,
-                             int wake_key) {
+                             int wake_key, int style_index) {
   if (!api || !api->draw_sprites) return;
   if (draw_offline_bike(api, L, b, pos, opacity, br_bike_get(b->bike_index)->ability, wake_key)) return;
   int32_t bike = b->bike_index >= 0 && b->bike_index < g_visual_count ? b->bike_index : 0;
@@ -2396,6 +2636,20 @@ static void draw_bike_sprite(const ft_engine_api *api, const ft_level *L, const 
   const br_vec anchor = {pos[BR_RIDER].x, pos[BR_RIDER].y - .42f};
   const br_vec body = {anchor.x + dx * cosf(radians) - dy * sinf(radians),
                        anchor.y + .42f + dx * sinf(radians) + dy * cosf(radians)};
+  /* A style's art, at the same pixel size as the bike's own (256 pixels to its picture's width) and moved by
+   * the style's shift from it. */
+  const br_bike_sprite *styled = NULL;
+  if (style_index >= 0 && style_index < BR_STYLE_COUNT && visual->crop_w > 0.f && !bike_is_modded(bike) &&
+      br_bike_get(bike)->game_type == kBikeStyles[style_index].type)
+    styled = style_sprite(api, style_index);
+  if (styled) {
+    const br_bike_style *st = &kBikeStyles[style_index];
+    const float pixel = visual->scale / (visual->crop_w * 256.f), along = st->shift_x * pixel, up = -st->shift_y * pixel;
+    const ft_sprite_draw draw = {to_view(L, offset_turned(body, cosf(radians), sinf(radians), along, up)),
+                                 {st->crop_w * pixel, st->crop_h * pixel}, radians, 0, {1.f, 1.f, 1.f, opacity}, {1.f, 1.f}};
+    api->draw_sprites(styled->atlas, 5.0f, &draw, 1);
+    return;
+  }
   const float width = visual->scale;
   /* C0064y: height = K.P / crop width * crop height, the crop in texture fractions */
   const float height = visual->crop_w > 0.f && visual->crop_h > 0.f ? width * visual->crop_h / visual->crop_w
@@ -2567,28 +2821,8 @@ static bool track_mesh_cap(br_track_mesh_builder *surface, const ft_level *L, br
 
 static ft_pipeline *track_pipeline_get(ft_game *game) {
   if (game->track_pipeline || game->track_pipeline_failed) return game->track_pipeline;
-  const ft_engine_api *api = game->engine;
-  if (!api || !api->resolve_data_path || !api->read_file || !api->pipeline_create) return NULL;
-  game->track_pipeline_failed = true; /* until it is made below */
-  char vert_path[1024], frag_path[1024];
-  api->resolve_data_path("shaders/track.vert.spv", vert_path, sizeof(vert_path));
-  api->resolve_data_path("shaders/track.frag.spv", frag_path, sizeof(frag_path));
-  void *vert = NULL, *frag = NULL; size_t vert_size = 0, frag_size = 0;
-  if (!api->read_file(vert_path, &vert, &vert_size) || !api->read_file(frag_path, &frag, &frag_size)) {
-    api->free_file_data(vert); api->free_file_data(frag);
-    if (api->log) api->log(FT_LOG_ERROR, "BikeRace", "Could not read the track shaders (data/games/bikerace/shaders): the track art is off.");
-    return NULL;
-  }
-  const ft_vertex_attr attrs[] = {{0,offsetof(ft_vertex,pos),FT_VERTEX_FLOAT2},
-                                  {1,offsetof(ft_vertex,color),FT_VERTEX_FLOAT3},
-                                  {2,offsetof(ft_vertex,uv),FT_VERTEX_FLOAT2}};
-  const ft_pipeline_desc desc = {.struct_size=sizeof(desc),.vertex_spirv=vert,.vertex_spirv_size=vert_size,
-      .fragment_spirv=frag,.fragment_spirv_size=frag_size,.instance_attrs=attrs,.instance_attr_count=3,
-      .instance_stride=0,.texture_count=1,.alpha_blend=true};
-  game->track_pipeline = api->pipeline_create(&desc);
-  api->free_file_data(vert); api->free_file_data(frag);
+  game->track_pipeline = mesh_pipeline_load(game->engine, "track");
   game->track_pipeline_failed = game->track_pipeline == NULL;
-  if (!game->track_pipeline && api->log) api->log(FT_LOG_ERROR, "BikeRace", "Could not create the track pipeline: the track art is off.");
   return game->track_pipeline;
 }
 
@@ -2914,10 +3148,10 @@ static void draw_track(ft_game *game, const ft_engine_api *api, const ft_level *
 
 /* Collision shapes exactly as the physics uses them. */
 static void draw_bike(const ft_engine_api *api, const ft_level *L, const br_bike *b, const br_vec pos[BR_MASS_COUNT], float opacity,
-                      bool render_game_assets, bool render_hitboxes, int wake_key) {
+                      bool render_game_assets, bool render_hitboxes, int wake_key, int style_index) {
   const br_bike_params *params = br_bike_get(b->bike_index);
-  /* A phase bike is a ghost: see-through, and fainter still while its ability is on. */
-  if (params->ability == BR_ABILITY_PHASE) opacity *= b->ability_on ? 0.3f : 0.6f;
+  /* The phase bike fades while it phases, as in Bike Race Deluxe (MaxAbilities.color). */
+  if (params->ability == BR_ABILITY_PHASE && b->ability_on) opacity *= 0.22f;
   /* the Phase Monster Plane bike is solid until it phases */
   if ((params->ability == BR_ABILITY_PHASE_MONSTER_PLANE || params->ability == BR_ABILITY_PHASE_MAGNET_PLANE) && b->ability_on) opacity *= 0.35f;
   const float front_r = br_bike_wheel_radius(params, true), rear_r = br_bike_wheel_radius(params, false);
@@ -2930,7 +3164,7 @@ static void draw_bike(const ft_engine_api *api, const ft_level *L, const br_bike
   const ft_color crash_line = {crash.r, crash.g, crash.b, 0.5f * opacity};
   const ft_color wheelbase = {spring.r, spring.g, spring.b, 0.5f * opacity};
 
-  if (render_game_assets) draw_bike_sprite(api, L, b, pos, opacity, wake_key);
+  if (render_game_assets) draw_bike_sprite(api, L, b, pos, opacity, wake_key, style_index);
   if (!render_hitboxes) return;
   api->draw_line(5.1f, to_view(L, pos[BR_REAR]), to_view(L, pos[BR_FRONT]), wheelbase, W_THIN);
   if (!b->crashed) {
@@ -3244,7 +3478,7 @@ static void render(ft_game *game, const ft_render_frame *frame) {
   for (int i = 0; i < BR_MASS_COUNT; ++i) pos[i] = lerp(before->bike.m[i].pos, now->bike.m[i].pos, frame->alpha);
   /* the plane's wake follows one run per world, and another for it drawn faded (a prediction or a dimmed group) */
   const int wake_key = frame->world_index >= 0 ? frame->world_index * 2 + (opacity < 1.f) : -1;
-  draw_bike(api, L, &now->bike, pos, opacity, game->render_game_assets, game->render_hitboxes, wake_key);
+  draw_bike(api, L, &now->bike, pos, opacity, game->render_game_assets, game->render_hitboxes, wake_key, (int)now->style - 1);
   draw_savestate_mark(game, api, frame);
 }
 
@@ -3404,15 +3638,26 @@ static bool track_world(ft_game *game, int32_t track, uint32_t *out_world, int32
   return false;
 }
 
-/* The bike a track starts on, from its world at the first tick (0, the regular bike, if unknown). */
-static int32_t track_bike(ft_game *game, int32_t track) {
+/* A track's world at its first tick, NULL if unknown. */
+static const ft_world *track_start_world(ft_game *game, int32_t track) {
   const ft_engine_api *api = game->engine;
   uint32_t wi = 0;
   int32_t start = 0;
-  if (!api->timeline_world_pair || !track_world(game, track, &wi, &start)) return 0;
   const ft_world *previous = NULL, *current = NULL;
-  if (api->timeline_world_pair(wi, start, &previous, &current) && current) return current->bike.bike_index;
-  return previous ? previous->bike.bike_index : 0;
+  if (!api->timeline_world_pair || !track_world(game, track, &wi, &start)) return NULL;
+  return api->timeline_world_pair(wi, start, &previous, &current) && current ? current : previous;
+}
+
+/* The bike a track starts on (0, the regular bike, if unknown). */
+static int32_t track_bike(ft_game *game, int32_t track) {
+  const ft_world *w = track_start_world(game, track);
+  return w ? w->bike.bike_index : 0;
+}
+
+/* The look it was given: 1 + its place in kBikeStyles, 0 for the bike's own. */
+static int track_style(ft_game *game, int32_t track) {
+  const ft_world *w = track_start_world(game, track);
+  return w ? w->style : 0;
 }
 
 static bool write_brtas(ft_game *game, const char *path, int32_t track, int32_t last) {
@@ -3623,7 +3868,7 @@ static void custom_bike_editor(ft_game *game, int32_t player, int32_t current) {
   br_bike_params *b = br_custom_get(k);
   if (k < BR_CUSTOM_FIXED) {
     static const char *const about[BR_CUSTOM_FIXED] = {
-        "The phase test bike is fixed. W toggles its ability (phase); while it is 1 the bike passes through every line. It uses the Ghost bike's stats, so it never crashes.",
+        "From Bike Race Deluxe (fixed). W toggles its ability (phase); while it is 1 the bike passes through every line. The Ghost bike's stats with lean 1.5, so it never crashes.",
         "From Bike Race Offline (fixed). W toggles the magnet; while it is 1, any line within 0.72 pulls each wheel towards it (strongest within 0.1). All-wheel drive, Regular's stats.",
         "From Bike Race Offline (fixed). 0.15 wheels on a long frame with soft rider springs; W toggles extend: the suspension pushes out 0.22, with a kick when a wheel is down. Lean 1.5 (steers harder in the air), climbs steep slopes harder, all-wheel drive. Crashes only when the rider point touches a line.",
         "From Bike Race Offline (fixed). Small wheels; in the air the wings give lift from the wheelbase's angle and the tilt, rolling fast on the rear wheel lifts it off. Brake folds the wings. Top speed 132; crashes at the helmet. It has no W ability.",
@@ -3836,6 +4081,98 @@ static void bike_picker_row(ft_game *game, int32_t player, int32_t current, cons
   igPopID();
 }
 
+/* Part of a texture (uv: left, top, right, bottom) in a panel, `w` by `h` points about `centre`. */
+static void panel_image(const ft_engine_api *engine, ImDrawList *dl, ft_texture *texture, const float uv[4], ImVec2 centre, float w, float h) {
+  const uint64_t id = panel_texture(engine, texture);
+  if (!id) return;
+  const ImTextureRef_c ref = {._TexData = NULL, ._TexID = (ImTextureID)id};
+  ImDrawList_AddImage(dl, ref, (ImVec2_c){centre.x - w * .5f, centre.y - h * .5f}, (ImVec2_c){centre.x + w * .5f, centre.y + h * .5f},
+                      (ImVec2_c){uv[0], uv[1]}, (ImVec2_c){uv[2], uv[3]}, 0xFFFFFFFFu);
+}
+
+/* A bike at rest in one of its styles (a place in kBikeStyles, -1 for its own look), as draw_bike_sprite
+ * places it. `ground` is the point between its wheels, `unit` the points to one unit of the game. */
+static void draw_style_picture(ft_game *game, ImDrawList *dl, int32_t bike, int index, ImVec2 ground, float unit) {
+  const ft_engine_api *api = game->engine;
+  const br_bike_params *p = br_bike_get(bike);
+  const br_bike_visual *visual = bike_visual(bike);
+  const float middle = (p->front_x + p->rear_x) * .5f;
+
+  const int slot = bike_wheel_slot(bike), drawing = slot == 0 ? visual->wheel_style : 0;
+  const float whole[4] = {0.f, 0.f, 1.f, 1.f}, *uv = whole;
+  ft_texture *wheel = NULL;
+  float shape = 1.f; /* height / width */
+  if (slot == 0 && drawing >= 0 && drawing < 3) {
+    const int atlas = map_atlas_for_world(game->current_level->world > 0 ? game->current_level->world : 1);
+    if (atlas >= 0) map_atlas_load(api, atlas);
+    if (atlas >= 0) wheel = g_map_atlases[atlas].texture;
+    uv = kWheelCrop[drawing];
+    shape = (uv[3] - uv[1]) / (uv[2] - uv[0]);
+  }
+  if (!wheel) {
+    wheel_sprite_load(api, slot);
+    wheel = g_wheel_sprites[slot].texture;
+    if (slot != 0 && g_wheel_sprites[slot].width) shape = (float)g_wheel_sprites[slot].height / (float)g_wheel_sprites[slot].width;
+  }
+  const float wheels[2] = {p->front_x, p->rear_x};
+  for (int i = 0; wheel && i < 2; ++i)
+    panel_image(api, dl, wheel, uv, (ImVec2){ground.x + (wheels[i] - middle) * unit, ground.y - .1f * unit}, .2f * unit, .2f * shape * unit);
+
+  const br_bike_sprite *own = bike < (int32_t)(sizeof(g_bike_sprites) / sizeof(g_bike_sprites[0])) ? &g_bike_sprites[bike] : NULL;
+  ImVec2 body = {ground.x + (visual->offset_x - middle) * unit, ground.y - (.31f + visual->offset_y) * unit};
+  const br_bike_sprite *styled = style_sprite(api, index);
+  if (styled && visual->crop_w > 0.f) {
+    const br_bike_style *st = &kBikeStyles[index];
+    const float pixel = visual->scale / (visual->crop_w * 256.f) * unit, size = (float)styled->art_size;
+    const float crop[4] = {0.f, 0.f, st->crop_w / size, st->crop_h / size};
+    body.x += st->shift_x * pixel;
+    body.y += st->shift_y * pixel;
+    panel_image(api, dl, styled->texture, crop, body, st->crop_w * pixel, st->crop_h * pixel);
+  } else if (own) {
+    bike_sprite_load(api, bike);
+    if (own->state != 1 || visual->crop_w <= 0.f) return;
+    const float crop[4] = {0.f, 0.f, visual->crop_w, visual->crop_h};
+    panel_image(api, dl, own->texture, crop, body, visual->scale * unit, visual->scale * visual->crop_h / visual->crop_w * unit);
+  }
+}
+
+/* The Style button, next to the bike's name: it shows the styles the game has for this bike, and a click on
+ * one takes it. Nothing for a bike with none, or when the imported APK had no art for them. */
+static void bike_style_button(ft_game *game, int32_t player, int32_t current) {
+  if (current < 0 || current >= BR_CUSTOM_INDEX || !br_bikes_imported() || bike_is_modded(current)) return;
+  const int32_t type = br_bike_get(current)->game_type;
+  if (!style_has_art(game->engine, bike_style_find(type, 1)) && !style_has_art(game->engine, bike_style_find(type, 2))) return;
+  const int picked = track_style(game, player) - 1;
+  const int shown = picked >= 0 && picked < BR_STYLE_COUNT && kBikeStyles[picked].type == type ? kBikeStyles[picked].style : 0;
+  igSameLine(0.f, 12.f);
+  if (igSmallButton("Style")) igOpenPopup_Str("bike_styles", 0);
+  if (!igBeginPopup("bike_styles", 0)) return;
+  const float unit = 11.f * igGetFontSize(), w = .84f * unit, h = .7f * unit;
+  for (int style = 0; style <= 2; ++style) {
+    const int index = style ? bike_style_find(type, style) : -1;
+    if (style && !style_has_art(game->engine, index)) continue;
+    if (style) igSameLine(0.f, 8.f);
+    igPushID_Int(style);
+    const bool clicked = igInvisibleButton("style", (ImVec2){w, h}, 0);
+    const bool hovered = igIsItemHovered(0);
+    const ImVec2_c lo = igGetItemRectMin(), hi = igGetItemRectMax();
+    ImDrawList *dl = igGetWindowDrawList();
+    ImDrawList_AddRectFilled(dl, lo, hi, igGetColorU32_Col(hovered ? ImGuiCol_FrameBgHovered : ImGuiCol_FrameBg, 1.f), 4.f, 0);
+    ImDrawList_PushClipRect(dl, lo, hi, true);
+    draw_style_picture(game, dl, current, index, (ImVec2){(lo.x + hi.x) * .5f, hi.y - .05f * unit}, unit);
+    ImDrawList_PopClipRect(dl);
+    char number[4];
+    snprintf(number, sizeof(number), "%d", style + 1);
+    ImDrawList_AddText_Vec2(dl, (ImVec2_c){lo.x + 6.f, lo.y + 3.f}, 0xFFFFFFFFu, number, NULL);
+    if (style == shown) ImDrawList_AddRect(dl, lo, hi, igGetColorU32_Col(ImGuiCol_CheckMark, 1.f), 4.f, 0, 2.f);
+    igPopID();
+    if (!clicked) continue;
+    if (style != shown && game->engine->set_starting_int) game->engine->set_starting_int(player, "bike_style", style ? type * 10 + style : 0);
+    igCloseCurrentPopup();
+  }
+  igEndPopup();
+}
+
 static void player_panel(ft_game *game, const ft_ui_frame *frame) {
   if (!igBegin(BR_PANEL_PLAYER, NULL, ImGuiWindowFlags_NoFocusOnAppearing)) {
     igEnd();
@@ -3854,6 +4191,7 @@ static void player_panel(ft_game *game, const ft_ui_frame *frame) {
     return;
   }
   igText("Bike: %s", br_bike_get(current)->name);
+  bike_style_button(game, player, current);
 
   int modded = 0;
   for (int32_t i = 0; i < br_bike_count(); ++i) modded += bike_is_modded(i) ? 1 : 0;
@@ -3873,7 +4211,7 @@ static void player_panel(ft_game *game, const ft_ui_frame *frame) {
   char custom_label[32];
   snprintf(custom_label, sizeof(custom_label), "Custom (%d)", br_custom_count());
   igRadioButton_IntPtr(custom_label, &g_bike_list_modded, 2);
-  if (igIsItemHovered(0)) igSetTooltip("Test bikes: the phase test bike, the Bike Race Offline Magnet, Monster and Plane bikes, and the bikes made with Create bike.");
+  if (igIsItemHovered(0)) igSetTooltip("Test bikes: Bike Race Deluxe's Phase Bike, the Bike Race Offline Magnet, Monster and Plane bikes, and the bikes made with Create bike.");
 
   /* As wide as the panel: the number column fits its text and the bike column takes the rest, so the
    * rows follow the panel's width while the text keeps its size. */
@@ -3958,6 +4296,7 @@ static void game_destroy(ft_game *game) {
   if (game) {
     if (game->engine && game->engine->pipeline_destroy) game->engine->pipeline_destroy(game->track_pipeline);
     bike_sprites_destroy(game->engine);
+    phase_body_destroy(game->engine);
     overlay_fonts_destroy(game->engine);
     br_ucl_shutdown(game->engine);
   }
@@ -4940,7 +5279,9 @@ static void import_status(void) {
   } else if (state == IMPORT_DONE && g_import.add_bikes) {
     if (g_import.added > 0)
       igText("Added %d bike%s from the APK (at the end of the bike list).", g_import.added, g_import.added == 1 ? "" : "s");
-    else
+    if (g_import.note[0])
+      igText("%s", g_import.note);
+    else if (g_import.added <= 0)
       igText("No new bikes: every bike in that APK matches one you already have.");
   } else if (state == IMPORT_DONE) {
     igText("Imported %d tracks.", g_import.tracks);

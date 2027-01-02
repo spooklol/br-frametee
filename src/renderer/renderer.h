@@ -37,7 +37,7 @@
 // Resources a game module may create at runtime, on top of the engine's own.
 #define MAX_CUSTOM_VERTEX_ATTRS 24
 #define MAX_CUSTOM_PIPELINES 16
-#define MAX_DYNAMIC_ATLASES 32
+#define MAX_DYNAMIC_ATLASES 256
 
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <malloc.h>

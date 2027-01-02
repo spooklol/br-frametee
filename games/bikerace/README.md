@@ -126,7 +126,8 @@ from drawing calls, later ones from encoded strings). So the start screen asks f
    has no value: Firebase remote config (`AppRemoteConfig`, by name), any never-started service
    singleton (by shape: a static getter of its own class that throws `IllegalStateException`), and
    Android calls on objects such a service would have held.
-3. **Write** each level as a `.brtrack` plus `index.txt`, bike sprites (`mNN.webp`), wheel assets,
+3. **Write** each level as a `.brtrack` plus `index.txt`, bike sprites (`mNN.webp`, and from 8.34.2 on the
+   other styles `mNN_skin1.webp`, `mNN_skin2.webp`), wheel assets,
    world atlases, track textures and each level pack's card (`world_*_default.webp`,
    `christmas_level_card_default.webp`) into `bike_assets/`, and the largest launcher icon framed as
    `thumbnail.png`, into the module's data directory.
@@ -292,6 +293,20 @@ back).
 
 A bike without art of its own (a mod that gives none, or an image that does not load) is drawn
 with the Regular bike's art and layout.
+
+**Bike styles.** 8.34.2 has two more looks for 26 of its bikes (its Choose Bike Style screen). For a bike
+that has them, the **Bike Race Player** panel shows a **Style** button next to the bike's name, which opens
+pictures of its styles, 1 (the bike's own look) to 3; a click takes one. The style is part of the track's starting state (`bike_style`: game type * 10 + style, so it only applies to
+that bike), saved with the project and used in exported videos; it changes nothing but the look. The
+crops and offsets (`kBikeStyles`) are the game's own (`Ca/X`). An import of an older version has no
+styles, and the button is not shown.
+
+**Phase Bike.** Bike Race Deluxe's (its bike 80), custom bike 2000. Its art comes from the Deluxe APK:
+**Add bikes from APK...** copies `assets/max/phase_body.png` and `phase_wheel.png` into
+`offline_assets/`; without them it has Regular's art. The body is drawn as Deluxe draws it, a grid whose
+fork and swingarm follow the wheels (`draw_phase_body`), at 22% opacity while it phases. Checked against
+Deluxe's own physics code, run on an emulator with the same inputs: 24 levels, 17,803 ticks (1,331 of
+them phasing), every rider and wheel position equal bit for bit.
 
 **Remove APKs** (start screen, after a confirmation) deletes everything the imports wrote: tracks,
 `bikes.txt`, `bike_assets/`, `thumbnail.png` (only the file types an import writes; `README.txt` and

@@ -19,7 +19,8 @@ from PIL import Image, ImageDraw
 
 SS = 8  # supersampling: the mod's Paint is antialiased
 
-COPIED = ["magnet_body.png", "magnet_wheel.png", "monster-bike-body.png", "plane-bike-body.png"]
+COPIED = ["magnet_body.png", "magnet_wheel.png", "monster-bike-body.png", "plane-bike-body.png",
+          "phase_body.png", "phase_wheel.png"]
 
 
 def argb(c):

@@ -2555,6 +2555,39 @@ static bool is_pack_card(const char *base) {
          (strncmp(base, "world_", 6) == 0 && len > 13 && strcmp(base + len - 13, "_default.webp") == 0);
 }
 
+/* The Phase Bike's art, from an APK that has it (Bike Race Deluxe), into offline_assets/ with the other
+ * ability bikes' art. True when it was there. */
+static bool import_phase_art(zip *zips, int zn, const char *out_dir) {
+  static const char *const names[] = {"phase_body.png", "phase_wheel.png"};
+  char dir[1100];
+  snprintf(dir, sizeof dir, "%s/offline_assets", out_dir);
+  int written = 0;
+  for (size_t k = 0; k < sizeof names / sizeof names[0]; ++k) {
+    char path[1200];
+    snprintf(path, sizeof path, "assets/max/%s", names[k]);
+    for (int z = 0; z < zn; ++z) {
+      const zip_entry *e = zip_find(&zips[z], path);
+      size_t size = 0;
+      uint8_t *data = e ? zip_read(&zips[z], e, &size) : NULL;
+      if (!data) continue;
+      int w = 0, h = 0, c = 0;
+      if (stbi_info_from_memory(data, (int)size, &w, &h, &c)) {
+        br_mkdir(out_dir);
+        br_mkdir(dir);
+        snprintf(path, sizeof path, "%.1100s/%s", dir, names[k]);
+        FILE *f = fopen(path, "wb");
+        if (f) {
+          const bool wrote = fwrite(data, 1, size, f) == size;
+          if (fclose(f) == 0 && wrote) ++written;
+        }
+      }
+      free(data);
+      break;
+    }
+  }
+  return written == (int)(sizeof names / sizeof names[0]);
+}
+
 static int import_bike_assets(zip *zips, int zn, const char *out_dir, const br_import_options *opt, char *error, size_t error_size) {
   /* This function extracts bike assets from the APK files */
   char dir[1100];
@@ -2570,7 +2603,7 @@ static int import_bike_assets(zip *zips, int zn, const char *out_dir, const br_i
     uint8_t *data;
   } bike_asset;
   
-  bike_asset assets[256];
+  bike_asset assets[512];
   int asset_count = 0;
   
   /* Scan APK zip archives for bike-related resources */
@@ -2589,7 +2622,9 @@ static int import_bike_assets(zip *zips, int zn, const char *out_dir, const br_i
         /* The drawable IDs used by the game resolve to m00.webp, m01.webp,
          * etc.  Restrict the basename so unrelated resources are not copied. */
         const bool numbered_body = base[0] == 'm' && base[1] >= '0' && base[1] <= '9' && base[2] >= '0' && base[2] <= '9' &&
-                                   strcmp(base + 3, ".webp") == 0;
+                                   (strcmp(base + 3, ".webp") == 0 ||
+                                    /* the bike's other styles (8.34.2): m13_skin1.webp */
+                                    (strncmp(base + 3, "_skin", 5) == 0 && base[8] >= '1' && base[8] <= '9' && strcmp(base + 9, ".webp") == 0));
         const bool wheel_asset = strcmp(base, "santa_wheel.webp") == 0 || strcmp(base, "black_friday_wheel.webp") == 0 ||
                                  strcmp(base, "doorbuster_wheel.webp") == 0 || strcmp(base, "black_thunder_wheel.webp") == 0;
         const size_t base_len = strlen(base);
@@ -2602,7 +2637,7 @@ static int import_bike_assets(zip *zips, int zn, const char *out_dir, const br_i
           int at = 0;
           while (at < asset_count && strcmp(assets[at].name, base) != 0) ++at;
           size_t size;
-          uint8_t *data = at < 256 ? zip_read(&zips[z], &zips[z].e[i], &size) : NULL;
+          uint8_t *data = at < 512 ? zip_read(&zips[z], &zips[z].e[i], &size) : NULL;
           if (data && at < asset_count && size <= assets[at].size) {
             free(data);
           } else if (data) {
@@ -2612,7 +2647,7 @@ static int import_bike_assets(zip *zips, int zn, const char *out_dir, const br_i
             assets[at].size = size;
             assets[at].data = data;
           }
-        } else if (asset_count < 256 && (numbered_body || wheel_asset || world_atlas || track_texture || world_ground)) {
+        } else if (asset_count < 512 && (numbered_body || wheel_asset || world_atlas || track_texture || world_ground)) {
             /* Extract the file */
             size_t size;
             uint8_t *data = zip_read(&zips[z], &zips[z].e[i], &size);
@@ -4054,6 +4089,7 @@ int br_import_apks(const char *const *paths, int path_count, const char *out_dir
     /* Extract bike assets */
     if (options && options->progress) options->progress(options->user, 0.98f, "Bike assets");
     import_bike_assets(s->zips, s->zn, out_dir, options, warn, sizeof warn);
+    import_phase_art(s->zips, s->zn, out_dir);
 
     /* Bikes: physics and render layout from the game's own bike code (modded bikes included). */
     if (options && options->progress) options->progress(options->user, 0.99f, "Bikes");
@@ -4089,7 +4125,14 @@ int br_import_add_bikes(const char *const *paths, int path_count, const char *ou
   if (options && options->progress) options->progress(options->user, 0.3f, "Building the APK's bikes");
   char tag[32];
   apk_tag(paths[0], tag, sizeof tag);
-  const int added = add_bikes(s->zips, s->zn, out_dir, tag, error, error_size);
+  int added = add_bikes(s->zips, s->zn, out_dir, tag, error, error_size);
+  /* Bike Race Deluxe's own bikes cannot be read from it, but its Phase Bike is one of the built-in ones: its art is enough. */
+  if (import_phase_art(s->zips, s->zn, out_dir)) {
+    if (added < 0) added = 0;
+    snprintf(error, error_size, "Added the Phase Bike's art.");
+  } else if (added >= 0 && error_size) {
+    error[0] = 0;
+  }
   session_close(s);
   free(s);
   return added;

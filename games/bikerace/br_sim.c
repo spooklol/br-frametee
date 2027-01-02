@@ -153,14 +153,14 @@ static void custom_fixed(int32_t k, const br_bike_params *p, const char *id, con
 
 void br_custom_reset(void) {
   memset(g_custom, 0, sizeof(g_custom));
-  /* The phase test bike: the Ghost bike's stats (it never crashes) with Regular's art, plus the phase
+  /* Bike Race Deluxe's Phase Bike (its bike 80): the Ghost bike's stats (it never crashes), plus the phase
    * ability and the Acrobatic bike's lean (1.5). */
   br_bike_params b = kBikes[0];
   for (size_t i = 0; i < sizeof(kBikes) / sizeof(kBikes[0]); ++i)
     if (strcmp(kBikes[i].id, "ghost") == 0) b = kBikes[i];
   b.ability = BR_ABILITY_PHASE;
   b.lean_gain = 1.5f;
-  custom_fixed(0, &b, "phase_test@custom", "Phase (test)");
+  custom_fixed(0, &b, "phase_test@custom", "Phase Bike");
   /* The Bike Race Offline mod's ability bikes, with the stats its MaxBikes.plusPhysics gives them (Regular's
    * 44/16/12, gravity -4, never unbreakable); their wheels, frame and abilities are in the physics below. */
   b = kBikes[0];
