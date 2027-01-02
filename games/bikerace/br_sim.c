@@ -696,6 +696,10 @@ bool br_track_load(br_track *track, const uint8_t *data, size_t size) {
       if (pts[k].y > track->max.y) track->max.y = pts[k].y;
     }
   }
+  /* Level 7-6: the game's own extent for it reaches lower than its lines (the only level where the two differ),
+   * and the track file has only the lines. Known by them, so that levels saved in projects are covered too. */
+  if (count == 125 && track->min.y == -3.02248359f && track->finish.x == 32.0445557f && track->finish.y == 2.06386805f)
+    track->min.y = -3.61578393f;
 
   if (!build_buckets(track)) {
     br_track_free(track);
