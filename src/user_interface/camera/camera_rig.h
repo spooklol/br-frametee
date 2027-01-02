@@ -9,6 +9,9 @@ struct gfx_handler_t;
 // game, the viewport camera, and the path drawn over the level.
 
 double camera_rig_ticks_per_second(struct gfx_handler_t *h);
+// The tick the game is drawn at for a fractional one: not before the earliest
+// group starts, and the whole tick last reached when replays are not interpolated.
+double camera_rig_shown_tick(struct gfx_handler_t *h, double tick);
 
 enum { CAMERA_MAX_FRAMED = CAMERA_MAX_SUBJECTS + 1 };
 // Who the shot is about at `seconds`, as a player track: whose HUD a video

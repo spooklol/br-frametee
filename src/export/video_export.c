@@ -7,6 +7,7 @@
 #include <system/compat_threads.h>
 #include <system/fs.h>
 #include <system/save.h>
+#include <user_interface/camera/camera_rig.h>
 #include <user_interface/camera/camera_timeline.h>
 #include <user_interface/timeline/timeline_model.h>
 #include <math.h>
@@ -793,8 +794,7 @@ void video_export_step(gfx_handler_t *h, video_export_job_t *job, void (*draw)(g
   // time remap puts it, frozen, slowed or reversed.
   const double seconds = o->start_time + (double)job->frame_index * o->fps_den / o->fps_num;
   const double tps = game_ticks_per_second(&h->game_host) > 0 ? game_ticks_per_second(&h->game_host) : 50.0;
-  const double tick = fmax((double)model_get_min_global_tick(&h->user_interface.timeline),
-                          camera_game_tick(&h->user_interface.camera_timeline, seconds, tps));
+  const double tick = camera_rig_shown_tick(h, camera_game_tick(&h->user_interface.camera_timeline, seconds, tps));
   const double current = ceil(tick);
   if (current > INT32_MAX) { video_export_stop(h, job, false); return; }
   h->user_interface.timeline.current_tick = (int)current;

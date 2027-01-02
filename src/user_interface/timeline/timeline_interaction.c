@@ -253,6 +253,7 @@ void interaction_update_mouse(timeline_state_t *ts) {
   float speed_scale = ts->is_reversing ? 2.0f : 1.0f;
   float intra = fminf((igGetTime() - ts->last_update_time) / (1.f / (ts->playback_speed * speed_scale)), 1.f);
   if (ts->is_reversing) intra = 1.f - intra;
+  if (!ts->ui->interpolate_replays && !ts->recording) intra = 1.f;
   int group_tick = model_group_playhead_tick(ts, ts->active_group_index);
   game_host_t *host = &ts->ui->gfx_handler->game_host;
   const int aim_field = engine_input_cursor_field();

@@ -100,6 +100,8 @@ struct ui_handler_t {
   int effects_snippet_id;
   bool vsync;
   bool show_fps;
+  // Replays are drawn blended between ticks; off, each tick is held until the next.
+  bool interpolate_replays;
   // The timeline view scrolls along with the playhead.
   bool follow_playhead;
   // Game module the user last worked with. Restored on startup so a project

@@ -500,6 +500,11 @@ void config_load(ui_handler_t *ui) {
       ui->show_fps = show_fps.u.boolean;
     }
 
+    toml_datum_t interpolate_replays = toml_get(graphics_settings, "interpolate_replays");
+    if (interpolate_replays.type == TOML_BOOLEAN) {
+      ui->interpolate_replays = interpolate_replays.u.boolean;
+    }
+
     toml_datum_t fps_limit = toml_get(graphics_settings, "fps_limit");
     if (fps_limit.type == TOML_INT64) {
       ui->fps_limit = (int)fps_limit.u.int64;
@@ -778,6 +783,7 @@ void config_save(ui_handler_t *ui) {
   fprintf(fp, "\n[graphics]\n");
   fprintf(fp, "vsync = %s\n", ui->vsync ? "true" : "false");
   fprintf(fp, "show_fps = %s\n", ui->show_fps ? "true" : "false");
+  fprintf(fp, "interpolate_replays = %s\n", ui->interpolate_replays ? "true" : "false");
   fprintf(fp, "fps_limit = %d\n", ui->fps_limit);
   fprintf(fp, "frames_in_flight = %d\n", ui->frames_in_flight);
   fprintf(fp, "lod_bias = %.2f\n", ui->lod_bias);

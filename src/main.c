@@ -925,7 +925,9 @@ int main(int argc, char **argv) {
       }
     }
     float intra = 1.f;
-    if ((timeline->is_playing || timeline->is_reversing) && timeline->playback_speed > 0) {
+    // Without interpolation a replay holds each tick; playing live stays smooth.
+    const bool interpolate = handler.user_interface.interpolate_replays || timeline->recording;
+    if (interpolate && (timeline->is_playing || timeline->is_reversing) && timeline->playback_speed > 0) {
       const float speed_scale = timeline->is_reversing ? 2.0f : 1.0f;
       intra = fminf((igGetTime() - timeline->last_update_time) /
                         (1.f / (timeline->playback_speed * speed_scale)),

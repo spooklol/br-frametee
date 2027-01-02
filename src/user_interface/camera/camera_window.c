@@ -387,7 +387,7 @@ void camera_editor_sync_game(ui_handler_t *ui) {
   // The game is the footage: show it at the remapped tick. The drawn tick is
   // the one at or after it, blended from the previous one by the fraction.
   double tick = camera_game_tick(&ui->camera_timeline, ed->playhead, ticks_per_second(ui));
-  tick = fmin(fmax(tick, (double)model_get_min_global_tick(ts)), (double)(INT_MAX / 2));
+  tick = fmin(camera_rig_shown_tick(ui->gfx_handler, tick), (double)(INT_MAX / 2));
   const double whole = ceil(tick);
   ts->current_tick = (int)whole;
   ed->game_intra = (float)(1.0 - (whole - tick));

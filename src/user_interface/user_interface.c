@@ -411,6 +411,8 @@ void render_menu_bar(ui_handler_t *ui) {
         }
         if (igSliderInt("FPS Limit", &ui->fps_limit, 0, 1000, "%d", 0)) config_save(ui);
         if (igIsItemHovered(ImGuiHoveredFlags_None)) igSetTooltip("0 = Unlimited");
+        if (igCheckbox("Interpolate Replays", &ui->interpolate_replays)) config_save(ui);
+        if (igIsItemHovered(ImGuiHoveredFlags_None)) igSetTooltip("Smooth motion between ticks, in playback and exported videos");
         if (igSliderInt("Frames in Flight", &ui->frames_in_flight, 1, MAX_FRAMES_IN_FLIGHT, "%d", ImGuiSliderFlags_AlwaysClamp))
           config_save(ui);
         if (igIsItemHovered(ImGuiHoveredFlags_None))
@@ -1452,6 +1454,7 @@ void ui_init_config(ui_handler_t *ui) {
   ui->mouse_axis_pending = 0.0;
   ui->vsync = true;
   ui->fps_limit = 0;
+  ui->interpolate_replays = true;
   ui->frames_in_flight = 2;
   ui->audio_volume = 1.f;
   ui->follow_playhead = true;
