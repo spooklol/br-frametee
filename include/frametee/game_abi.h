@@ -57,7 +57,7 @@ extern "C" {
  * ------------------------------------------------------------------------- */
 
 /* Bumped on any breaking change to the structures or calls below. */
-#define FT_GAME_ABI_VERSION 39u
+#define FT_GAME_ABI_VERSION 40u
 
 /* Reserved for describing revisions of one ABI in diagnostics. */
 #define FT_GAME_ABI_REVISION 0u
@@ -1570,6 +1570,10 @@ typedef struct ft_engine_api {
    * `value` (NULL for none). One undo step. False when there is no level or the recording is not one
    * of the open level's. Main thread. (ABI 39.) */
   bool (*import_recording)(const char *name, const void *data, size_t size, const char *prop_id, int64_t value);
+  /* The Interpolate Replays setting. Off, a recording that does not have every tick should hold the
+   * last one it has instead of filling in the ticks between; the engine simulates again when the
+   * setting changes. Any thread. (ABI 40.) */
+  bool (*interpolate_replays)(void);
 } ft_engine_api;
 
 /* The layer a 3D triangle names when it carries no texture. */

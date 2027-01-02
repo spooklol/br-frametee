@@ -179,6 +179,13 @@ void br_replay_pose(const br_replay *r, double tick, double out[3]) {
   }
 }
 
+void br_replay_sample(const br_replay *r, double tick, double out[3]) {
+  int k = tick > 0.0 ? (int)(tick / 6.0) : 0;
+  if (k > r->count - 1) k = r->count - 1;
+  if (k + 1 < r->count && sample_tick(r, k + 1) <= tick) ++k; /* the finish's sample, off the sixths */
+  memcpy(out, r->sample[k], sizeof(r->sample[0]));
+}
+
 /* ---- a growing text ---------------------------------------------------------------- */
 
 typedef struct text {

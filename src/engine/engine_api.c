@@ -745,6 +745,8 @@ static void api_invalidate_simulation(int32_t tick) {
   model_recalc_physics(&g_engine->user_interface.timeline, tick < 0 ? 0 : tick);
 }
 
+static bool api_interpolate_replays(void) { return !g_engine || g_engine->user_interface.interpolate_replays; }
+
 void engine_api_camera_get(ft_camera *out) { api_camera_get(out); }
 
 void engine_api_fill_state(ft_engine_state *out) {
@@ -1159,6 +1161,7 @@ const ft_engine_api *engine_api_init(gfx_handler_t *handler) {
       .recording_mouse_axis = api_recording_mouse_axis,
       .savestate = api_savestate,
       .import_recording = api_import_recording,
+      .interpolate_replays = api_interpolate_replays,
   };
   return &api;
 }

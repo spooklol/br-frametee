@@ -411,8 +411,12 @@ void render_menu_bar(ui_handler_t *ui) {
         }
         if (igSliderInt("FPS Limit", &ui->fps_limit, 0, 1000, "%d", 0)) config_save(ui);
         if (igIsItemHovered(ImGuiHoveredFlags_None)) igSetTooltip("0 = Unlimited");
-        if (igCheckbox("Interpolate Replays", &ui->interpolate_replays)) config_save(ui);
-        if (igIsItemHovered(ImGuiHoveredFlags_None)) igSetTooltip("Smooth motion between ticks, in playback and exported videos");
+        if (igCheckbox("Interpolate Replays", &ui->interpolate_replays)) {
+          config_save(ui);
+          // the game fills in a replay's missing ticks, or not, as it simulates
+          model_recalc_physics(&ui->timeline, 0);
+        }
+        if (igIsItemHovered(ImGuiHoveredFlags_None)) igSetTooltip("Smooth motion between the positions a replay has, in playback and exported videos");
         if (igSliderInt("Frames in Flight", &ui->frames_in_flight, 1, MAX_FRAMES_IN_FLIGHT, "%d", ImGuiSliderFlags_AlwaysClamp))
           config_save(ui);
         if (igIsItemHovered(ImGuiHoveredFlags_None))

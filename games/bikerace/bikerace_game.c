@@ -1941,8 +1941,9 @@ static bool recording_input(ft_game *game, const ft_recording *r, int32_t player
 }
 
 /* The bike as the replay has it at a tick: the rider where it was, the wheels where the bike's frame
- * puts them, as the game draws a ghost. Speeds come from the tick before. */
-static void replay_place(ft_world *w, const ft_recording *r, int32_t tick) {
+ * puts them, as the game draws a ghost. Speeds come from the tick before. With Interpolate Replays off
+ * the bike stays at each sample until the next, its speed still the one it rode at. */
+static void replay_place(const ft_engine_api *api, ft_world *w, const ft_recording *r, int32_t tick) {
   br_bike start;
   br_bike_spawn(&start, NULL, w->bike.bike_index);
   br_mass *const mass = w->bike.m;
@@ -1950,15 +1951,26 @@ static void replay_place(ft_world *w, const ft_recording *r, int32_t tick) {
   double now[3], before[3];
   br_replay_pose(&r->replay, tick, now);
   br_replay_pose(&r->replay, from, before);
+  const bool hold = api && api->interpolate_replays && !api->interpolate_replays();
+  double held[3], held_before[3];
+  br_replay_sample(&r->replay, tick, held);
+  br_replay_sample(&r->replay, from, held_before);
   for (int i = 0; i < BR_MASS_COUNT; ++i) {
     const double x = start.m[i].pos.x - start.m[BR_RIDER].pos.x, y = start.m[i].pos.y - start.m[BR_RIDER].pos.y;
     const double px = now[0] + cos(now[2]) * x - sin(now[2]) * y, py = now[1] + sin(now[2]) * x + cos(now[2]) * y;
     const double qx = before[0] + cos(before[2]) * x - sin(before[2]) * y, qy = before[1] + sin(before[2]) * x + cos(before[2]) * y;
     mass[i].pos = (br_vec){(float)px, (float)py};
     mass[i].vel = (br_vec){(float)((px - qx) * BR_TICKS_PER_SECOND), (float)((py - qy) * BR_TICKS_PER_SECOND)};
+    double along = (px - qx) * cos(now[2]) + (py - qy) * sin(now[2]);
+    if (hold) {
+      const double hx = held[0] + cos(held[2]) * x - sin(held[2]) * y, hy = held[1] + sin(held[2]) * x + cos(held[2]) * y;
+      const double bx = held_before[0] + cos(held_before[2]) * x - sin(held_before[2]) * y;
+      const double by = held_before[1] + sin(held_before[2]) * x + cos(held_before[2]) * y;
+      mass[i].pos = (br_vec){(float)hx, (float)hy};
+      along = (hx - bx) * cos(held[2]) + (hy - by) * sin(held[2]);
+    }
     if (i == BR_RIDER) continue;
     /* the wheels roll the way they go */
-    const double along = (px - qx) * cos(now[2]) + (py - qy) * sin(now[2]);
     mass[i].angle = (float)remainder(mass[i].angle - along / 0.1 * 57.29577951308232, 360.0);
     mass[i].spin = 0.f;
   }
@@ -1973,7 +1985,7 @@ static void world_step_playback(ft_game *game, ft_world *w, const void *inputs, 
   w->tilt_deg = 0.f;
   w->held = 0;
   w->tick++;
-  replay_place(w, r, playback[0].tick);
+  replay_place(game->engine, w, r, playback[0].tick);
   camera_tick(w);
   if (playback[0].tick >= r->replay.last_tick && w->finish_tick < 0) {
     w->bike.finished = true;
@@ -1984,7 +1996,7 @@ static void world_step_playback(ft_game *game, ft_world *w, const void *inputs, 
 static void world_place_playback(ft_game *game, ft_world *w, const ft_player_playback *playback, uint32_t player_count) {
   (void)game;
   if (!w || !w->level || !playback || player_count == 0 || !playback[0].recording) return;
-  replay_place(w, playback[0].recording, playback[0].tick);
+  replay_place(game->engine, w, playback[0].recording, playback[0].tick);
   camera_target(w, &w->cam);
 }
 

@@ -40,6 +40,8 @@ void br_replay_free(br_replay *r);
 /* The pose at a world tick (0 is the start): rider point and wheelbase angle. The samples are six
  * ticks apart; a curve through them fills in the ticks between. */
 void br_replay_pose(const br_replay *r, double tick, double out[3]);
+/* The last sample taken by a tick, as it is. */
+void br_replay_sample(const br_replay *r, double tick, double out[3]);
 
 /* Opens the Replay window. */
 void br_replay_open(void);
